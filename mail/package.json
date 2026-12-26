@@ -1,0 +1,27 @@
+{
+  "name": "pigeonstack-mail",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "description": "The mail bridge: name@example.com for Loft's Mail app. Takes mail from the internet on port 25 and seals it into the person's Mail inbox on the storage servers; sends what Mail hands it, signed for the domain (DKIM). Keeps no mail.",
+  "scripts": {
+    "start": "node bridge.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "mailauth": "8.1.0",
+    "nodemailer": "10.5.0",
+    "peerpigeon": "github:PeerPigeon/PeerPigeon#efa88ed",
+    "pigeonidp": "https://codeload.github.com/PeerPigeon/PigeonIdP/tar.gz/09b43a21fa36cd1cd06d35bc8b26da3febbb507e",
+    "smtp-server": "3.21.6",
+    "unsea": "https://codeload.github.com/PeerPigeon/unsea/tar.gz/2c5175ce65f516548c634c08bf72580d80758c5e",
+    "werift": "0.24.4",
+    "ws": "8.23.1"
+  },
+  "overrides": {
+    "@peculiar/asn1-schema": "2.11.1",
+    "@peculiar/asn1-x509": "2.11.1",
+    "@peculiar/asn1-x509-logotype": "2.11.1"
+  }
+}

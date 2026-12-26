@@ -1,0 +1,738 @@
+#!/bin/bash
+# PigeonStack: a FreeRTC relay (federated), a PigeonFS storage server and, optionally, a PigeonAI server and
+# a mail bridge, run on this machine with Node (macOS or Linux; no VM, no containers).
+#
+#   ./pigeon up [--yes] [--local] [--dir <folder>]   set up what is missing, start the services. The first
+#                            time it asks what to run and where; --yes (or no terminal) takes the
+#                            recommended answers; --dir says which folder everything goes in; --local keeps
+#                            it to this machine and its network (no federation, no router changes)
+#   ./pigeon check           OK or FAIL for each service; exits 0 only when all that should run answer
+#   ./pigeon status          each service, the address on the network, the links
+#   ./pigeon logs [relay|pigeonfs|pigeonai|mail]   follow a service's log (relay and pigeonfs when none is named)
+#   ./pigeon update          pull the repos (and this one), restart the services
+#   ./pigeon restart         restart the services
+#   ./pigeon down            stop them
+#   ./pigeon autostart on|off   start it all when you log in (macOS) or when the machine starts (Linux, systemd)
+#   ./pigeon claim <account key>   the relay and PigeonFS are yours in console.peerpigeon.io (the key it shows)
+#   ./pigeon claim --remove        nobody's
+#   ./pigeon name [--domain example.com]   a name and certificate for the relay (wss://), on your own domain
+#
+# Settings: .env (see .env.example). The first ./pigeon up writes it; change it later there, then
+# ./pigeon restart. macOS's own bash (3.2) runs this.
+set -euo pipefail
+
+STACK_DIR="$(cd "$(dirname "$0")" && pwd)"
+AI_LABEL=ooo.peer.pigeonstack.pigeonai
+
+say() { printf '\033[1m%s\033[0m\n' "$*"; }
+warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
+die() { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
+usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# The first time: where everything goes (the repos and every service's data). On a Mac, external drives
+# come first, largest first, then the home folder; on Linux, real filesystems this user can write to.
+# One a line. Functions, not inline in $(...): macOS's bash 3.2 misparses a case or a comment inside $(...).
+mac_drives() {
+  for v in /Volumes/*; do
+    [ -d "$v" ] || continue
+    # The startup disk shows up in /Volumes too, as a link to /: not that one.
+    [ "$(cd "$v" && pwd -P)" = / ] && continue
+    [ -w "$v" ] || continue
+    printf '%s\t%s\n' "$(df -k "$v" | awk 'NR==2 {print $2}')" "$v"
+  done | sort -rn | cut -f2-
+  [ -w "$HOME" ] && echo "$HOME"
+  return 0
+}
+linux_drives() {
+  # Real filesystems: not memory, containers' layers or network shares. The startup disk: the home folder.
+  df -kPT 2>/dev/null \
+    | awk 'NR>1 && $2 !~ /^(tmpfs|devtmpfs|overlay|squashfs|nfs|nfs4|cifs|smbfs|ramfs|fuse)$/ && $2 !~ /^fuse\./ {print $3 "\t" $7}' \
+    | sort -rn | cut -f2- | while IFS= read -r m; do
+      if printf '%s' "$m" | grep -Eq '^/(boot|snap|proc|sys|dev|run)(/|$)'; then continue; fi
+      [ "$m" = / ] && m="$HOME"
+      if [ -w "$m" ]; then echo "$m"; fi
+    done | awk '!seen[$0]++'
+  return 0
+}
+
+# The first run's questions. Every part is optional; the recommended answer is what Enter takes, and what
+# --yes (or a run with no terminal to ask in) takes for all of them.
+YES="" BASE_DIR="" LOCAL=""
+has_tty() { ( : </dev/tty ) 2>/dev/null; }
+ask() { # ask "Question" default -> the answer (Enter: the default)
+  if [ -n "$YES" ]; then printf '%s' "$2"; return; fi
+  printf '%s [%s]: ' "$1" "$2" >&2
+  a=""; read -r a </dev/tty || a=""
+  printf '%s' "${a:-$2}"
+}
+ask_yes() { # ask_yes "Question" Y|N -> 0 for yes
+  if [ -z "$YES" ]; then
+    if [ "$2" = Y ]; then printf '%s [Y/n]: ' "$1"; else printf '%s [y/N]: ' "$1"; fi
+    a=""; read -r a </dev/tty || a=""
+  else a=""; fi
+  case "${a:-$2}" in [yY]*) return 0 ;; *) return 1 ;; esac
+}
+# A setting in .env: the line replaced (or a commented-out one taken up), else added.
+set_env() {
+  K="$1" V="$2" awk 'BEGIN { k = ENVIRON["K"]; v = ENVIRON["V"]; done = 0 }
+    !done && ($0 ~ "^" k "=" || $0 ~ "^# *" k "=") { print k "=" v; done = 1; next }
+    { print }
+    END { if (!done) print k "=" v }' "$STACK_DIR/.env" > "$STACK_DIR/.env.tmp" && mv "$STACK_DIR/.env.tmp" "$STACK_DIR/.env"
+}
+# What the first run said to do once the services are up (claim is done at once).
+FIRST_NAME="" FIRST_AUTOSTART=""
+
+first_run() {
+  if [ -z "$YES" ] && ! has_tty; then
+    YES=1
+    say "No terminal to ask in: taking the recommended answers (as ./pigeon up --yes does)."
+  fi
+  if [ -n "$YES" ]; then
+    # Everything beside this folder, unless --dir says where.
+    drive="${BASE_DIR:-$(dirname "$STACK_DIR")}"
+    mkdir -p "$drive" 2>/dev/null || true
+    [ -d "$drive" ] && [ -w "$drive" ] || die "Can't write to $drive: ./pigeon up --yes --dir <a folder you can write to>"
+    drive="$(cd "$drive" && pwd)"
+  else
+    say "Setting up PigeonStack. Every part is optional: Enter takes the recommended answer."
+    echo
+    say "Where should PigeonStack keep everything (the repos and every service's data)?"
+    # Largest first: the first is the default (PigeonFS keeps rooms and files, so it wants the most room).
+    drives=()
+    if [ -n "$BASE_DIR" ]; then list="$BASE_DIR"; elif [ "$(uname -s)" = Darwin ]; then list=$(mac_drives); else list=$(linux_drives); fi
+    while IFS= read -r d; do [ -n "$d" ] && drives+=("$d"); done <<EOF
+$list
+EOF
+    [ ${#drives[@]} -gt 0 ] || die "No folder this user can write to: ./pigeon up --dir <folder>"
+    i=1
+    for d in "${drives[@]}"; do
+      echo "  $i) $d ($(df -h "$d" | awk 'NR==2 {print $2}'), $(df -h "$d" | awk 'NR==2 {print $4}') free)"
+      i=$((i + 1))
+    done
+    pick=""
+    while :; do
+      printf 'Which [1-%s, Enter = 1]: ' "${#drives[@]}"
+      read -r pick </dev/tty || die "No answer: run ./pigeon up again."
+      [ -z "$pick" ] && pick=1
+      case "$pick" in *[!0-9]*) ;; *) [ "$pick" -ge 1 ] && [ "$pick" -le ${#drives[@]} ] && break ;; esac
+    done
+    drive="${drives[$((pick - 1))]}"
+  fi
+  repos=$(ask "Where the repos go (cloned there if missing)" "$drive/PigeonStack-repos")
+  data="$drive/PigeonStack-data"
+
+  [ -n "$YES" ] || { echo; say "What to run"; }
+  relay=no pfs=no ai=off mail=no maxgb=10 port=9443 tls=8443
+  [ -n "$YES" ] || echo "A relay introduces peers to each other for PeerPigeon apps, in the public federation. It keeps nothing."
+  if ask_yes "Run a relay? (recommended)" Y; then
+    relay=yes
+    # One router forwards the relay's direct port to one machine: a second PigeonStack takes the next port.
+    if ask_yes "Is another PigeonStack already running on this network?" N; then port=9444 tls=8444; fi
+  fi
+  [ -n "$YES" ] || echo "A PigeonFS storage server keeps rooms' records and files (ciphertext only) while nobody is online."
+  if ask_yes "Run a PigeonFS storage server? (recommended)" Y; then
+    pfs=yes
+    [ -n "$YES" ] || echo "  $drive has $(df -h "$drive" | awk 'NR==2 {print $4}') free."
+    while :; do
+      maxgb=$(ask "  The most it keeps, GB (0: no limit)" 10)
+      case "$maxgb" in ''|*[!0-9.]*) echo "  A number of GB, please." ;; *) break ;; esac
+    done
+  fi
+  [ -n "$YES" ] || echo "A PigeonAI server runs AI models for PeerPigeon apps' networks. PigeonAI is not a public repo yet: answer no."
+  if ask_yes "Run a PigeonAI server?" N; then ai=on; fi
+  [ -n "$YES" ] || { echo "A mail bridge gives Loft's Mail app name@your domain with the rest of the internet (it needs port 25"
+    echo "forwarded to this machine, and DNS records it prints for you). Mail is not a public repo yet: answer no."; }
+  if ask_yes "Run a mail bridge?" N; then
+    mail=yes
+    mdomain=""
+    while [ -z "$mdomain" ]; do mdomain=$(ask "  Your mail domain (the part after @)" ""); done
+    mdomain=$(printf '%s' "$mdomain" | tr 'A-Z' 'a-z')
+    mhost=$(ask "  The mail server's name (the MX record's)" "mail.$mdomain")
+    mapp=""
+    while [ -z "$mapp" ]; do mapp=$(ask "  The Mail app's ID in Loft (Loft shows it in the app's details)" ""); done
+    mpost=$(ask "  Who gets postmaster@ and abuse@ (a Loft name; Enter: nobody)" "")
+  fi
+
+  key=""
+  if [ -z "$YES" ]; then
+    echo
+    say "Yours in the console"
+    echo "Claiming makes the relay and PigeonFS yours in console.peerpigeon.io$([ "$mail" = yes ] && echo ', and you the mail bridge'"'"'s admin')."
+    echo "Your account key: console.peerpigeon.io → sign in → Relays → Add a relay."
+    while :; do
+      key=$(ask "Your account key (Enter: later, with ./pigeon claim)" "")
+      [ -z "$key" ] && break
+      printf '%s' "$key" | grep -Eq '^[A-Za-z0-9_-]{20,100}\.[A-Za-z0-9_-]{20,100}$' && break
+      echo "That isn't an account key: copy the one the console shows."
+    done
+    if [ "$relay" = yes ]; then
+      echo "A name gives the relay wss:// (on your domain, with a certificate), so https pages like the console reach it."
+      echo "It needs your own FreeRTC Worker on Cloudflare and a domain there, and logs in to Cloudflare in a browser."
+      if ask_yes "Name the relay once it is up?" N; then FIRST_NAME=1; fi
+    fi
+    if [ "$(uname -s)" = Darwin ]; then q="Start PigeonStack whenever you log in? (recommended)"; else q="Start PigeonStack whenever this machine starts? (recommended)"; fi
+    if ask_yes "$q" Y; then FIRST_AUTOSTART=1; fi
+  fi
+  # Autostart only when asked for: --yes leaves it off (./pigeon autostart on turns it on).
+  [ -n "$FIRST_AUTOSTART" ] || touch "$STACK_DIR/.autostart-off"
+
+  cp "$STACK_DIR/.env.example" "$STACK_DIR/.env"
+  set_env GITPIGEON "$repos"
+  set_env RELAY_ON "$relay"
+  set_env PIGEONFS_ON "$pfs"
+  set_env PIGEONFS_MAX_GB "$maxgb"
+  set_env PIGEONAI_ON "$ai"
+  set_env RELAY_DATA "$data/relay"
+  set_env PIGEONFS_DATA "$data/pigeonfs"
+  set_env PIGEONAI_DATA "$data/pigeonai"
+  set_env PIGEON_LOGS "$drive/PigeonStack-logs"
+  set_env RELAY_DIRECT_PORT "$port"
+  set_env RELAY_TLS_PORT "$tls"
+  # --local: nothing leaves this network, and the router is asked for nothing.
+  if [ -n "$LOCAL" ]; then set_env RELAY_FEDERATION off; set_env PIGEONFS_ICE_PORTS off; fi
+  if [ "$mail" = yes ]; then
+    set_env MAIL_APP "$mapp"
+    set_env MAIL_DOMAIN "$mdomain"
+    set_env MAIL_HOST "$mhost"
+    set_env MAIL_ALIAS "$mhost"
+    [ -n "$mpost" ] && set_env MAIL_POSTMASTER "$mpost"
+  fi
+  if [ -n "$key" ]; then
+    now=$(($(date +%s) * 1000))
+    for d in "$data/relay" "$data/pigeonfs"; do
+      mkdir -p "$d"
+      ( umask 077; printf '{\n  "v": 1,\n  "owner": "%s",\n  "at": %s\n}\n' "$key" "$now" > "$d/owner.json" )
+    done
+  fi
+
+  echo
+  say "PigeonStack goes in $drive:"
+  echo "  repos      $repos"
+  echo "  data       $data"
+  [ "$relay" = yes ] && echo "  relay      yes: direct port $port/udp, wss port $tls once named"
+  [ "$relay" = yes ] || echo "  relay      no (the others use the public relays)"
+  [ "$pfs" = yes ] && echo "  PigeonFS   yes: keeps at most $([ "$maxgb" = 0 ] && echo 'no limit' || echo "$maxgb GB")"
+  [ "$pfs" = yes ] || echo "  PigeonFS   no"
+  [ "$ai" = off ] && echo "  PigeonAI   no" || echo "  PigeonAI   yes"
+  [ "$mail" = yes ] && echo "  mail       $mdomain, through $mhost" || echo "  mail       no"
+  [ -n "$key" ] && echo "  claimed    yes" || echo "  claimed    not yet (./pigeon claim <key>)"
+  echo "  (settings: $STACK_DIR/.env; change them there later, then ./pigeon restart)"
+  echo
+}
+
+# After the first ./pigeon up has started everything: what it was asked to do then, and what is left.
+after_first_run() {
+  [ -n "${FIRST_RUN_DONE:-}" ] || return 0
+  if [ -n "$FIRST_AUTOSTART" ]; then "$0" autostart on || warn "Autostart wasn't set up: ./pigeon autostart on"; fi
+  echo
+  say "What is left for you"
+  if [ "${RELAY_FEDERATION:-mesh}" = off ]; then
+    echo "- Local only (RELAY_FEDERATION=off, PIGEONFS_ICE_PORTS=off in .env): to join the public federation,"
+    echo "  remove those two lines from $STACK_DIR/.env and ./pigeon restart."
+  elif [ "$RELAY_ON" = yes ] || [ -n "${MAIL_APP:-}" ]; then
+    if [ "$(uname -s)" = Darwin ] || [ -n "$(ip -4 route show default 2>/dev/null | grep -E 'via (10\.|192\.168\.|172\.)' || true)" ]; then
+      echo "- Behind a router: the relay asks it for nothing (RELAY_FEDERATION=mesh), so it serves this network"
+      echo "  unless it can be reached from outside. To put it in the public federation, set RELAY_FEDERATION=full in"
+      echo "  .env (the relay then asks the router to open TCP 8788 and UDP ${RELAY_DIRECT_PORT:-9443}) or forward those by hand, then"
+      echo "  ./pigeon restart.$([ "$PIGEONFS_ON" = yes ] && echo " PigeonFS asks the router for UDP ${PIGEONFS_ICE_PORTS:-9445-9564}; its log says whether it got it.")"
+    else
+      echo "- In your server provider's firewall, open:$([ "$RELAY_ON" = yes ] && echo " TCP 8788, UDP ${RELAY_DIRECT_PORT:-9443}, TCP ${RELAY_TLS_PORT:-8443} (the relay)")$([ "$PIGEONFS_ON" = yes ] && echo ", TCP 5173 (PigeonFS's page), UDP ${PIGEONFS_ICE_PORTS:-9445-9564} (browsers' links to PigeonFS; set PIGEONFS_PUBLIC_IP)")$([ -n "${MAIL_APP:-}" ] && echo ", TCP 25 (mail)")."
+    fi
+  fi
+  if [ -n "${MAIL_APP:-}" ]; then
+    echo "- Mail: forward TCP 25 to this machine, and add the DNS records in $(mail_data)/dns.txt to $MAIL_DOMAIN."
+    echo "  Then turn on each address in console.peerpigeon.io → Mail."
+  fi
+  if [ -n "$FIRST_NAME" ]; then "$0" name || warn "The relay wasn't named: ./pigeon name, when you are ready."; fi
+  [ -f "$PIGEONFS_DATA/owner.json" ] || [ -f "$RELAY_DATA/owner.json" ] || echo "- Claim it: ./pigeon claim <your account key> (console.peerpigeon.io → Relays → Add a relay)."
+  [ -f "$STACK_DIR/.autostart-off" ] && echo "- Start it by itself after a restart: ./pigeon autostart on"
+  echo "- ./pigeon check says whether each part answers; ./pigeon status shows the links."
+}
+
+load_env() {
+  if [ ! -f "$STACK_DIR/.env" ]; then
+    case "$cmd" in up) ;; *) die "Not set up yet: ./pigeon up (add --yes to take the recommended answers without questions)." ;; esac
+    first_run
+    FIRST_RUN_DONE=1
+  fi
+  set -a
+  # shellcheck disable=SC1091
+  . "$STACK_DIR/.env"
+  set +a
+  # ~ in a folder: this user's home.
+  PIGEON_LOGS="${PIGEON_LOGS:-$(dirname "$GITPIGEON")/PigeonStack-logs}"
+  for v in GITPIGEON RELAY_DATA PIGEONFS_DATA PIGEONAI_DATA PIGEON_LOGS; do
+    eval "val=\${$v}"
+    case "$val" in "~"*) val="$HOME${val#\~}" ;; esac
+    eval "export $v=\"\$val\""
+  done
+  export STACK_DIR RELAY_REPO="${RELAY_REPO:-freertc}"
+  # Each part is optional. Not set at all: the relay and PigeonFS run, with no limit on what PigeonFS
+  # keeps (the first run writes 10 GB unless told otherwise); PigeonAI and the mail bridge don't.
+  export RELAY_ON="${RELAY_ON:-yes}" PIGEONFS_ON="${PIGEONFS_ON:-yes}" PIGEONFS_MAX_GB="${PIGEONFS_MAX_GB:-0}"
+  case "$RELAY_ON" in yes|no) ;; *) die "RELAY_ON=$RELAY_ON in .env: yes or no" ;; esac
+  case "$PIGEONFS_ON" in yes|no) ;; *) die "PIGEONFS_ON=$PIGEONFS_ON in .env: yes or no" ;; esac
+  case "$PIGEONFS_MAX_GB" in ''|*[!0-9.]*) die "PIGEONFS_MAX_GB=$PIGEONFS_MAX_GB in .env: a number of GB (0: no limit)" ;; esac
+  case "${PIGEONAI_ON:-off}" in off|no|'') PIGEONAI_ON=off ;; *) PIGEONAI_ON=on ;; esac
+  export PIGEONAI_ON PIGEONAI_HOLD_GB="${PIGEONAI_HOLD_GB:-8}"
+  ensure_repos
+  # Its repo couldn't be cloned: no PigeonAI server.
+  [ -n "$PIGEONAI_MISSING" ] && PIGEONAI_ON=off
+  return 0
+}
+
+# ---- The PigeonAI server (PIGEONAI_ON=on): started in the background and started again if it stops; its
+# packages in the repo's node_modules, its log in PIGEON_LOGS. Not a LaunchAgent on macOS: one can't read
+# an external drive (exit 78) without Full Disk Access, while a program started from a terminal may.
+AI_PLIST="$HOME/Library/LaunchAgents/$AI_LABEL.plist"
+ai_log() { echo "$PIGEON_LOGS/pigeonai.log"; }
+ai_pidfile() { echo "$PIGEON_LOGS/pigeonai.pid"; }
+lan_ip() {
+  if [ "$(uname -s)" = Darwin ]; then
+    iface=$(route -n get default 2>/dev/null | awk '/interface:/ {print $2; exit}' || true)
+    ipconfig getifaddr "${iface:-en0}" 2>/dev/null || true
+  else
+    a=$(ip -4 -o route get 1.1.1.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' | head -1 || true)
+    [ -n "$a" ] || a=$(hostname -I 2>/dev/null | awk '{print $1}' || true)
+    echo "$a"
+  fi
+}
+# The relay the PigeonAI server and the mail bridge signal through: this one's, when it runs (at $1), else
+# none: they find the public relays themselves.
+signal_at() { if [ "$RELAY_ON" = yes ]; then echo "ws://$1:8788/ws"; fi; }
+ai_down() {
+  # The LaunchAgent an earlier PigeonStack made: gone.
+  if [ -f "$AI_PLIST" ]; then launchctl unload "$AI_PLIST" 2>/dev/null || true; rm -f "$AI_PLIST"; fi
+  pid=$(cat "$(ai_pidfile)" 2>/dev/null || true)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null || true; fi
+  rm -f "$(ai_pidfile)"
+  # The server and the process it runs for each network.
+  pkill -f "server/server.ts --dir $PIGEONAI_DATA" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do pgrep -f "server/server.ts --dir $PIGEONAI_DATA" >/dev/null || return 0; sleep 1; done
+  pkill -9 -f "server/server.ts --dir $PIGEONAI_DATA" 2>/dev/null || true
+  return 0
+}
+ai_up() {
+  [ "$PIGEONAI_ON" = on ] || { ai_down; return 0; }
+  node=$(find_node); [ -x "$node" ] || exit 1
+  repo="$GITPIGEON/PigeonAI"
+  [ -f "$repo/package.json" ] || die "$repo is missing (clone it into $GITPIGEON first)."
+  lock=$( (shasum -a 256 "$repo/package-lock.json" 2>/dev/null || sha256sum "$repo/package-lock.json" 2>/dev/null || echo none) | cut -c1-64)
+  if [ "$(cat "$repo/node_modules/.pigeon-lock" 2>/dev/null)" != "$lock" ] || [ ! -e "$repo/node_modules/.bin/tsx" ]; then
+    say "PigeonAI: installing packages"
+    (cd "$repo" && PATH="$(dirname "$node"):$PATH" npm_config_allow_remote=all npm_config_allow_git=all \
+      npm ci --no-audit --no-fund --loglevel=error) || die "PigeonAI: npm ci failed (its log above)."
+    echo "$lock" > "$repo/node_modules/.pigeon-lock"
+  fi
+  sig=$(signal_at 127.0.0.1)
+  ai_down
+  mkdir -p "$PIGEON_LOGS"
+  log=$(ai_log)
+  # Kept small: past 50 MB it starts over.
+  if [ -f "$log" ] && [ "$(wc -c < "$log")" -gt 50000000 ]; then mv -f "$log" "$log.1"; fi
+  (
+    cd "$repo"
+    nohup bash -c 'while :; do "$0" node_modules/.bin/tsx server/server.ts --dir "$1" --hold "$2" ${3:+--signal "$3"}; echo "[pigeonstack] the server stopped ($?); starting it again in 10 s"; sleep 10; done' \
+      "$node" "$PIGEONAI_DATA" "$PIGEONAI_HOLD_GB" "$sig" </dev/null >>"$log" 2>&1 &
+    echo $! > "$(ai_pidfile)"
+  )
+  say "PigeonAI server: started (log: $log)"
+}
+ai_state() {
+  pid=$(cat "$(ai_pidfile)" 2>/dev/null || true)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && pgrep -f "server/server.ts --dir $PIGEONAI_DATA" >/dev/null; then echo "running"; fi
+}
+
+# ---- The mail bridge (mail/, README there): takes port 25 on this machine's own address (the router
+# forwards 25 here). Only once MAIL_APP (the Mail app's ID in Loft) and MAIL_DOMAIN are in .env; started
+# again if it stops; its log in PIGEON_LOGS.
+mail_log() { echo "$PIGEON_LOGS/mail.log"; }
+mail_pidfile() { echo "$PIGEON_LOGS/mail.pid"; }
+mail_data() { echo "${MAIL_DATA:-$(dirname "$GITPIGEON")/PigeonStack-mail}"; }
+mail_down() {
+  pid=$(cat "$(mail_pidfile)" 2>/dev/null || true)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null || true; fi
+  rm -f "$(mail_pidfile)"
+  pkill -f "$STACK_DIR/mail/bridge.mjs" 2>/dev/null || true
+  for _ in 1 2 3 4 5; do pgrep -f "$STACK_DIR/mail/bridge.mjs" >/dev/null || return 0; sleep 1; done
+  pkill -9 -f "$STACK_DIR/mail/bridge.mjs" 2>/dev/null || true
+  return 0
+}
+mail_up() {
+  [ -n "${MAIL_APP:-}" ] || { mail_down; return 0; }
+  [ -n "${MAIL_DOMAIN:-}" ] || die "MAIL_APP is in .env without MAIL_DOMAIN: add MAIL_DOMAIN=<your mail domain> (mail/README.md)."
+  node=$(find_node); [ -x "$node" ] || exit 1
+  dir="$STACK_DIR/mail"
+  sum=$( (shasum -a 256 "$dir/package.json" 2>/dev/null || sha256sum "$dir/package.json") | cut -c1-64)
+  if [ "$(cat "$dir/node_modules/.pigeon-sum" 2>/dev/null)" != "$sum" ]; then
+    say "Mail bridge: installing packages"
+    (cd "$dir" && PATH="$(dirname "$node"):$PATH" npm_config_allow_remote=all npm_config_allow_git=all \
+      npm install --no-audit --no-fund --loglevel=error) || die "Mail bridge: npm install failed (its log above)."
+    echo "$sum" > "$dir/node_modules/.pigeon-sum"
+  fi
+  mail_down
+  data=$(mail_data); mkdir -p "$data" "$PIGEON_LOGS"
+  log=$(mail_log)
+  if [ -f "$log" ] && [ "$(wc -c < "$log")" -gt 50000000 ]; then mv -f "$log" "$log.1"; fi
+  (
+    cd "$dir"
+    MAIL_DATA="$data" MAIL_SIGNAL="$(signal_at 127.0.0.1)" MAIL_OWNER_FILE="$PIGEONFS_DATA/owner.json" nohup bash -c 'while :; do "$0" "$1"; echo "[pigeonstack] the mail bridge stopped ($?); starting it again in 10 s"; sleep 10; done' \
+      "$node" "$dir/bridge.mjs" </dev/null >>"$log" 2>&1 &
+    echo $! > "$(mail_pidfile)"
+  )
+  say "Mail bridge: started, port ${MAIL_PORT:-25} (log: $log; DNS records for your domain: $data/dns.txt)"
+}
+mail_state() {
+  [ -n "${MAIL_APP:-}" ] || { echo "off (no MAIL_APP in .env)"; return; }
+  if pgrep -f "$STACK_DIR/mail/bridge.mjs" >/dev/null; then
+    on=$(grep -o 'Reading Mail.s messages[^)]*)' "$(mail_log)" 2>/dev/null | tail -1 | sed 's/.*(//; s/)//' || true)
+    out=$(grep -o 'Port 25 out: .*' "$(mail_log)" 2>/dev/null | tail -1 || true)
+    echo "running${on:+, $on}${out:+; $out}"
+  else echo "not running (./pigeon logs mail)"; fi
+}
+# The repos PigeonStack runs, cloned into GITPIGEON when missing. PigeonAI's repo is not public yet: the clone uses this
+# machine's GitHub sign-in, and without access PigeonStack runs the relay and PigeonFS without it.
+PIGEONAI_MISSING=""
+repo_url() {
+  case "$1" in
+    freertc) echo https://github.com/PeerPigeon/freertc ;;
+    PigeonFS) echo https://github.com/PeerPigeon/PigeonFS ;;
+    PigeonAI) echo https://github.com/PeerPigeon/PigeonAI ;;
+    *) echo "" ;;
+  esac
+}
+ensure_repos() {
+  want=""
+  [ "$RELAY_ON" = yes ] && want="$RELAY_REPO"
+  [ "$PIGEONFS_ON" = yes ] && want="$want PigeonFS"
+  [ "$PIGEONAI_ON" = on ] && want="$want PigeonAI"
+  for repo in $want; do
+    [ -f "$GITPIGEON/$repo/package.json" ] && continue
+    url=$(repo_url "$repo")
+    [ -n "$url" ] || die "$GITPIGEON/$repo is missing: clone it there first (GITPIGEON and RELAY_REPO in .env)."
+    [ -e "$GITPIGEON/$repo" ] && die "$GITPIGEON/$repo is there but holds no repo: move it away and run this again."
+    # PigeonAI (not public yet) is tried by up and update only: other commands just go without it.
+    if [ "$repo" = PigeonAI ]; then case "${cmd:-}" in up|update) ;; *) PIGEONAI_MISSING=1; continue ;; esac; fi
+    say "Cloning $repo into $GITPIGEON/$repo"
+    mkdir -p "$GITPIGEON"
+    # No asking for a password: a repo this machine can't clone fails at once.
+    if GIT_TERMINAL_PROMPT=0 git clone -q "$url" "$GITPIGEON/$repo"; then continue; fi
+    if [ "$repo" = PigeonAI ]; then
+      warn "PigeonAI's repo is not public yet and this machine can't clone it: running the relay and PigeonFS without it."
+      PIGEONAI_MISSING=1
+      continue
+    fi
+    die "Could not clone $url: check this machine's internet connection and run this again."
+  done
+}
+# ---- The services: each started in the background with Node and started again if it stops; logs and
+# pids in PIGEON_LOGS.
+node_ok() { "$1" -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=5)?0:1)' 2>/dev/null; }
+# Node 22.5 or later: this machine's, else one installed (with nvm) next to the repos.
+find_node() {
+  n=$(command -v node || true)
+  if [ -n "$n" ] && node_ok "$n"; then echo "$n"; return; fi
+  nvm_dir="$(dirname "$GITPIGEON")/nvm"
+  if [ ! -s "$nvm_dir/nvm.sh" ]; then
+    say "Installing Node 22 ($nvm_dir)" >&2
+    mkdir -p "$nvm_dir"
+    curl -fsSL https://raw.githubusercontent.com/nvm-sh/nvm/v0.40.3/install.sh | NVM_DIR="$nvm_dir" PROFILE=/dev/null bash >&2 \
+      || die "Could not install Node: install Node 22 (nodejs.org) and run this again."
+  fi
+  # shellcheck disable=SC1091
+  n=$(NVM_DIR="$nvm_dir" bash -c '. "$NVM_DIR/nvm.sh" >/dev/null && { nvm ls 22 >/dev/null 2>&1 || nvm install 22 >&2; } && nvm which 22' | tail -1)
+  [ -x "$n" ] && node_ok "$n" || die "Could not install Node 22: install it (nodejs.org) and run this again."
+  echo "$n"
+}
+logs_dir() { echo "$PIGEON_LOGS"; }
+# Packages, for this machine, when a repo's lockfile changed (or never installed).
+install_packages() {
+  repo="$GITPIGEON/$1"; node="$2"
+  lock=$( (shasum -a 256 "$repo/package-lock.json" 2>/dev/null || sha256sum "$repo/package-lock.json" 2>/dev/null) | cut -c1-64)
+  if [ "$(cat "$repo/node_modules/.pigeon-lock" 2>/dev/null)" != "${lock:-none}" ]; then
+    say "$1: installing packages"
+    # npm 12 (Node 26) refuses URL and git dependencies by default; ours point at our own public repos
+    # on GitHub (unsea, freertc, PeerPigeon), so allow them. Older npm ignores these settings.
+    (cd "$repo" && PATH="$(dirname "$node"):$PATH" npm_config_allow_remote=all npm_config_allow_git=all \
+      npm ci --no-audit --no-fund --loglevel=error) || die "$1: npm ci failed (its log above)."
+    echo "${lock:-none}" > "$repo/node_modules/.pigeon-lock"
+  fi
+}
+svc_pid() { cat "$(logs_dir)/$1.pid" 2>/dev/null || true; }
+svc_running() { p=$(svc_pid "$1"); [ -n "$p" ] && kill -0 "$p" 2>/dev/null; }
+# What a service's processes have on their command line, whatever started them.
+svc_pattern() {
+  case "$1" in
+    relay) echo "FREERTC_DATA_DIR=$RELAY_DATA " ;;
+    pigeonfs) echo "src/node/server.ts --dir $PIGEONFS_DATA " ;;
+  esac
+}
+svc_stop() {
+  # The loop that starts it again, then what it runs; and any left by a run whose pid file is gone.
+  for p in $(svc_pid "$1") $(pgrep -f -- "$(svc_pattern "$1")" 2>/dev/null || true); do
+    pkill -P "$p" 2>/dev/null || true; kill "$p" 2>/dev/null || true
+  done
+  rm -f "$(logs_dir)/$1.pid"
+}
+# Started in the background, again 10 s after it stops; its output in <logs>/<name>.log.
+svc_start() {
+  name="$1"; dir="$2"; shift 2
+  svc_stop "$name"
+  logs=$(logs_dir); mkdir -p "$logs"
+  log="$logs/$name.log"
+  if [ -f "$log" ] && [ "$(wc -c < "$log")" -gt 50000000 ]; then mv -f "$log" "$log.1"; fi
+  (
+    cd "$dir"
+    nohup bash -c 'while :; do "$@"; echo "[pigeonstack] stopped ($?); starting again in 10 s"; sleep 10; done' bash "$@" </dev/null >>"$log" 2>&1 &
+    echo $! > "$logs/$name.pid"
+  )
+}
+stack_up() {
+  node=$(find_node); [ -x "$node" ] || exit 1
+  say "Node: $("$node" -v) ($node)"
+  if [ "$RELAY_ON" = yes ]; then
+    install_packages "$RELAY_REPO" "$node"
+    mkdir -p "$RELAY_DATA"
+    say "Relay: on this machine, port 8788, direct port ${RELAY_DIRECT_PORT:-9443}/udp, wss port ${RELAY_TLS_PORT:-8443} once named (./pigeon name)"
+    # mesh (FreeRTC's default, freertc spec §13.9): the router is asked for nothing, and the relay federates
+    # when it can be reached without that. RELAY_FEDERATION=full asks the router to open its ports (UPnP or
+    # NAT-PMP); off keeps it to this network.
+    svc_start relay "$GITPIGEON/$RELAY_REPO" env HOST=0.0.0.0 PORT=8788 FREERTC_DATA_DIR="$RELAY_DATA" \
+      FREERTC_FEDERATION="${RELAY_FEDERATION:-mesh}" FREERTC_DIRECT_PORT="${RELAY_DIRECT_PORT:-9443}" FREERTC_TLS_PORT="${RELAY_TLS_PORT:-8443}" "$node" scripts/node-relay.mjs
+    # PigeonFS signals through the relay just started.
+    for _ in $(seq 1 30); do curl -s -m 2 -o /dev/null http://127.0.0.1:8788/health && break; sleep 1; done
+  else svc_stop relay; fi
+  if [ "$PIGEONFS_ON" = yes ]; then
+    install_packages PigeonFS "$node"
+    mkdir -p "$PIGEONFS_DATA"
+    say "PigeonFS: keeping rooms and files in $PIGEONFS_DATA (at most $([ "$PIGEONFS_MAX_GB" = 0 ] && echo 'no limit' || echo "$PIGEONFS_MAX_GB GB"))"
+    sig=$(signal_at 127.0.0.1)
+    svc_start pigeonfs "$GITPIGEON/PigeonFS" "$node" node_modules/.bin/tsx src/node/server.ts \
+      --dir "$PIGEONFS_DATA" --max-gb "$PIGEONFS_MAX_GB" ${sig:+--signal "$sig"}
+    [ "$RELAY_ON" = yes ] && move_relay_accounts "$node"
+  else svc_stop pigeonfs; fi
+  ai_up
+  mail_up
+}
+# Relays keep no accounts now (PigeonIdP's live on the storage servers). Accounts an older relay kept in
+# its identities.json go to the storage servers once, and the file becomes identities.moved.json.
+move_relay_accounts() {
+  [ -f "$RELAY_DATA/identities.json" ] || return 0
+  say "Moving the accounts the relay kept to the storage servers"
+  ( cd "$GITPIGEON/PigeonFS" && "$1" node_modules/.bin/tsx src/node/move-accounts.ts "$RELAY_DATA" --signal ws://127.0.0.1:8788/ws ) \
+    || say "The accounts were not all moved; ./pigeon move-accounts tries again"
+}
+stack_down() { svc_stop pigeonfs; svc_stop relay; ai_down; mail_down; }
+stack_status() {
+  echo "PigeonStack on $(uname -s) $(uname -m)"
+  ip=$(lan_ip)
+  [ -n "$ip" ] && echo "Address on the network: $ip"
+  for s in relay pigeonfs; do
+    on=$RELAY_ON; [ $s = pigeonfs ] && on=$PIGEONFS_ON
+    if [ "$on" = yes ]; then printf '  %-9s %s\n' "$s" "$(svc_running "$s" && echo running || echo 'not running')"; else printf '  %-9s %s\n' "$s" "off (not run here)"; fi
+  done
+  if [ "$PIGEONAI_ON" = off ]; then echo "  pigeonai  off (PIGEONAI_ON=off, or its repo couldn't be cloned)"
+  else st=$(ai_state); printf '  %-9s %s\n' pigeonai "${st:-not running}"; fi
+  fed=""
+  [ "$RELAY_ON" = yes ] && fed=$(curl -s -m 3 http://127.0.0.1:8788/health | sed -n 's/.*"relay_url":"\([^"]*\)".*/\1/p' || true)
+  [ "$RELAY_ON" = yes ] && case "${RELAY_FEDERATION:-mesh}:$fed" in
+    off:*) echo "Relay federation: off (RELAY_FEDERATION=off): this machine and its network only" ;;
+    *:*/t/*) echo "Relay federation: through a cloud tunnel ($fed): the router did not open its ports, so it is not in the relay directory" ;;
+    *:ws://127.*|*:ws://localhost*|*:ws://10.*|*:ws://192.168.*|*:ws://172.*|*:) echo "Relay federation: not in it (mode ${RELAY_FEDERATION:-mesh}): not reachable from the internet, or just started. It serves this network; its log says why" ;;
+    *) echo "Relay federation: direct, ${fed} (open port, no tunnel)" ;;
+  esac
+  if [ -n "$ip" ]; then
+    [ "$RELAY_ON" = yes ] && echo "Relay:          ws://$ip:8788/ws  (stats: http://$ip:8788/stats)"
+    [ "$PIGEONFS_ON" = yes ] && echo "PigeonFS page:  https://$ip:5173/  (keeps at most $([ "$PIGEONFS_MAX_GB" = 0 ] && echo 'no limit' || echo "$PIGEONFS_MAX_GB GB"))"
+    [ "$PIGEONAI_ON" != off ] && echo "PigeonAI page:  https://$ip:5174/?network=pigeonchess-ai&room=global&model=network"
+  fi
+  echo "Mail bridge: $(mail_state)"
+  echo "Logs: $(logs_dir)"
+}
+# OK or FAIL for each part that should run, waiting up to a minute for one that has just started.
+# Exits 0 only when every one answers.
+stack_check() {
+  failed=0
+  ok() { echo "OK    $*"; }
+  bad() { echo "FAIL  $*"; failed=1; }
+  waits() { for _ in $(seq 1 30); do if "$@"; then return 0; fi; sleep 2; done; return 1; }
+  relay_answers() { curl -s -m 3 http://127.0.0.1:8788/health 2>/dev/null | grep -q '"ok":true'; }
+  pigeonfs_answers() { [ "$(curl -sk -m 3 -o /dev/null -w '%{http_code}' https://127.0.0.1:5173/ 2>/dev/null)" = 200 ]; }
+  if [ "$RELAY_ON" = yes ]; then
+    if svc_running relay && waits relay_answers; then ok "relay      http://127.0.0.1:8788/health"; else bad "relay      not answering on port 8788 (./pigeon up starts it; its log: $(logs_dir)/relay.log)"; fi
+  else echo "OFF   relay      (RELAY_ON=no)"; fi
+  if [ "$PIGEONFS_ON" = yes ]; then
+    if svc_running pigeonfs && waits pigeonfs_answers; then ok "pigeonfs   https://127.0.0.1:5173/"; else bad "pigeonfs   not answering on port 5173 (./pigeon up starts it; its log: $(logs_dir)/pigeonfs.log)"; fi
+  else echo "OFF   pigeonfs   (PIGEONFS_ON=no)"; fi
+  if [ "$PIGEONAI_ON" = on ]; then
+    if [ -n "$(ai_state)" ]; then ok "pigeonai   running"; else bad "pigeonai   not running (its log: $(ai_log))"; fi
+  else echo "OFF   pigeonai   (PIGEONAI_ON=off)"; fi
+  if [ -n "${MAIL_APP:-}" ]; then
+    if pgrep -f "$STACK_DIR/mail/bridge.mjs" >/dev/null; then ok "mail       running"; else bad "mail       not running (its log: $(mail_log))"; fi
+  else echo "OFF   mail       (no MAIL_APP in .env)"; fi
+  return $failed
+}
+
+# ---- Starting at login on macOS, so the services come back on their own after a restart.
+# A LaunchAgent runs ./pigeon up at login. This script may live on a drive that is not mounted yet at
+# login, so the agent waits up to 10 minutes for it; and launchd runs it again (a minute apart) if `up`
+# fails. ./pigeon up, update and restart set it up whenever it is missing.
+mac_autostart_plist() { echo "$HOME/Library/LaunchAgents/ooo.peer.pigeonstack.plist"; }
+mac_autostart_on() {
+  plist=$(mac_autostart_plist)
+  mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+  wait_cmd="for i in \$(seq 1 120); do [ -x '$STACK_DIR/pigeon' ] &amp;&amp; exec '$STACK_DIR/pigeon' up; sleep 5; done; echo 'PigeonStack: $STACK_DIR is not there after 10 minutes (is the drive plugged in?)'; exit 1"
+  {
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>'
+    printf '%s\n' '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">'
+    printf '%s\n' '<plist version="1.0"><dict>'
+    printf '%s\n' '  <key>Label</key><string>ooo.peer.pigeonstack</string>'
+    printf '%s\n' '  <key>ProgramArguments</key><array><string>/bin/bash</string><string>-c</string>'
+    printf '    <string>%s</string>\n' "$wait_cmd"
+    printf '%s\n' '  </array>'
+    printf '%s\n' '  <key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>'
+    printf '%s\n' '  <key>RunAtLoad</key><true/>'
+    printf '%s\n' '  <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>'
+    printf '%s\n' '  <key>ThrottleInterval</key><integer>60</integer>'
+    printf '  <key>StandardOutPath</key><string>%s</string>\n' "$HOME/Library/Logs/pigeonstack.log"
+    printf '  <key>StandardErrorPath</key><string>%s</string>\n' "$HOME/Library/Logs/pigeonstack.log"
+    printf '%s\n' '</dict></plist>'
+  } > "$plist"
+  launchctl unload "$plist" 2>/dev/null || true
+  launchctl load "$plist"
+  say "PigeonStack starts by itself when you log in (log: ~/Library/Logs/pigeonstack.log)."
+}
+# Set up whenever it is missing or older than this one (a Mac only; ./pigeon autostart off removes it, and
+# it stays off: a .autostart-off file next to this script says so).
+mac_autostart_ensure() {
+  [ "$(uname -s)" = Darwin ] || return 0
+  [ -f "$STACK_DIR/.autostart-off" ] && return 0
+  plist=$(mac_autostart_plist)
+  if [ -f "$plist" ] && grep -q 'ThrottleInterval' "$plist"; then return 0; fi
+  mac_autostart_on
+}
+
+# ---- Starting at boot on Linux (a VPS, say): a systemd service that runs ./pigeon up and, on stop, down.
+# As root, the system's own (/etc/systemd/system); as anyone else, the user's (~/.config/systemd/user),
+# with lingering on so it starts at boot, not at login.
+linux_autostart() {
+  command -v systemctl >/dev/null || die "No systemd here: start it at boot another way (cron: @reboot cd $STACK_DIR && ./pigeon up)."
+  [ -f "$STACK_DIR/.env" ] || die "Run ./pigeon up once first (it asks where everything goes), then ./pigeon autostart on."
+  if [ "$(id -u)" = 0 ]; then unit_dir=/etc/systemd/system; sc="systemctl"; target=multi-user.target
+  else unit_dir="$HOME/.config/systemd/user"; sc="systemctl --user"; target=default.target; fi
+  unit="$unit_dir/pigeonstack.service"
+  case "${1:-}" in
+    on)
+      rm -f "$STACK_DIR/.autostart-off"
+      mkdir -p "$unit_dir"
+      linux_unit "$target" > "$unit"
+      $sc daemon-reload
+      $sc enable pigeonstack.service >/dev/null
+      if [ "$(id -u)" != 0 ]; then loginctl enable-linger "$(id -un)" 2>/dev/null || warn "Couldn't keep your services on without a login (as root: loginctl enable-linger $(id -un)): until then it starts when you log in."; fi
+      say "PigeonStack starts when this machine does ($unit). Its log: journalctl ${sc#systemctl } -u pigeonstack" ;;
+    off)
+      $sc disable pigeonstack.service >/dev/null 2>&1 || true
+      rm -f "$unit"; $sc daemon-reload
+      say "Autostart off (what runs now keeps running: ./pigeon down stops it)." ;;
+    *) die "./pigeon autostart on|off" ;;
+  esac
+}
+# The service: ./pigeon up once at start (it starts the relay and PigeonFS in the background, which the
+# service keeps), ./pigeon down at stop.
+linux_unit() {
+  printf '%s\n' \
+    '[Unit]' \
+    "Description=PigeonStack: a FreeRTC relay and a PigeonFS storage server ($STACK_DIR)" \
+    'Wants=network-online.target' \
+    'After=network-online.target' \
+    '' \
+    '[Service]' \
+    'Type=oneshot' \
+    'RemainAfterExit=yes' \
+    "WorkingDirectory=$STACK_DIR" \
+    'Environment=PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin' \
+    "ExecStart=$STACK_DIR/pigeon up" \
+    "ExecStop=$STACK_DIR/pigeon down" \
+    'TimeoutStartSec=15min' \
+    '' \
+    '[Install]' \
+    "WantedBy=$1"
+}
+
+cmd="${1:-status}"
+case "$cmd" in help|-h|--help) usage; exit 0 ;; esac
+if [ "$cmd" = up ]; then
+  shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --yes|-y) YES=1 ;;
+      --local) LOCAL=1 ;;
+      --dir) [ $# -ge 2 ] || die "./pigeon up --dir <folder>"; BASE_DIR="$2"; shift ;;
+      *) die "./pigeon up [--yes] [--local] [--dir <folder>]" ;;
+    esac
+    shift
+  done
+  set -- up
+fi
+load_env
+case "$cmd" in
+  up) stack_up; mac_autostart_ensure; echo; stack_status; after_first_run ;;
+  status) stack_status ;;
+  check) stack_check ;;
+  logs)
+    l=$(logs_dir)
+    case "${2:-}" in
+      pigeonai) tail -n 200 -f "$(ai_log)" ;;
+      mail) tail -n 200 -f "$(mail_log)" ;;
+      relay|pigeonfs) tail -n 200 -f "$l/$2.log" ;;
+      *) tail -n 50 -f "$l"/relay.log "$l"/pigeonfs.log ;;
+    esac ;;
+  update)
+    for repo in "$RELAY_REPO" PigeonFS PigeonAI; do [ -d "$GITPIGEON/$repo/.git" ] || continue; say "$repo"
+      GIT_TERMINAL_PROMPT=0 git -C "$GITPIGEON/$repo" pull --ff-only || warn "$repo: not pulled (no sign-in for it here, or it has changes of its own); running what is there"
+    done
+    git -C "$STACK_DIR" pull --ff-only 2>/dev/null || true
+    stack_up; mac_autostart_ensure; echo; stack_status ;;
+  restart) stack_up; mac_autostart_ensure; stack_status ;;
+  move-accounts) [ -f "$RELAY_DATA/identities.json" ] || say "Nothing to move: no $RELAY_DATA/identities.json (moved already, or the relay never kept any)"; move_relay_accounts "$(find_node)" ;;
+  down) stack_down; say "Stopped." ;;
+  name)
+    # A name and a Let's Encrypt certificate for this relay on your domain (freertc's `name`, kept by your
+    # FreeRTC Worker): then it also serves wss:// on RELAY_TLS_PORT, which https pages (the console) can
+    # reach. Once per machine; it asks you to log in to Cloudflare in the browser if you are not already.
+    shift
+    [ "$RELAY_ON" = yes ] || die "No relay runs here (RELAY_ON=no in .env): nothing to name."
+    node=$(find_node); [ -x "$node" ] || exit 1
+    [ -f "$GITPIGEON/$RELAY_REPO/bin/freertc.mjs" ] || die "No relay in $GITPIGEON/$RELAY_REPO: ./pigeon up first"
+    # freertc asks which of your FreeRTC Workers and domains, when --domain doesn't say.
+    say "Naming the relay ($RELAY_DATA), wss port ${RELAY_TLS_PORT:-8443}"
+    ( cd "$GITPIGEON/$RELAY_REPO" && FREERTC_DATA_DIR="$RELAY_DATA" "$node" bin/freertc.mjs name "$@" ) || exit 1
+    say "Restarting the relay so it serves its name"
+    exec "$0" restart ;;
+  claim)
+    # The relay and PigeonFS read their owner from owner.json in their data folders, on each ask: no restart.
+    key="${2:-}"
+    if [ "$key" = --remove ]; then
+      rm -f "$RELAY_DATA/owner.json" "$PIGEONFS_DATA/owner.json"
+      say "The relay and PigeonFS have no owner now."
+      exit 0
+    fi
+    printf '%s' "$key" | grep -Eq '^[A-Za-z0-9_-]{20,100}\.[A-Za-z0-9_-]{20,100}$' \
+      || die "./pigeon claim <account key>: the key console.peerpigeon.io shows under Relays → Add a relay"
+    now=$(($(date +%s) * 1000))
+    for d in "$RELAY_DATA" "$PIGEONFS_DATA"; do
+      mkdir -p "$d"
+      ( umask 077; printf '{\n  "v": 1,\n  "owner": "%s",\n  "at": %s\n}\n' "$key" "$now" > "$d/owner.json" )
+    done
+    say "The relay and PigeonFS are yours: open console.peerpigeon.io and press Refresh."
+    if [ -n "${MAIL_APP:-}" ]; then say "The mail bridge takes its admin from this too: restarting it"; mail_up; fi ;;
+  autostart)
+    if [ "$(uname -s)" != Darwin ]; then linux_autostart "${2:-}"; exit 0; fi
+    plist=$(mac_autostart_plist)
+    case "${2:-}" in
+      on) rm -f "$STACK_DIR/.autostart-off"; mac_autostart_on ;;
+      off) launchctl unload "$plist" 2>/dev/null || true; rm -f "$plist"; touch "$STACK_DIR/.autostart-off"; say "Autostart off (./pigeon autostart on turns it back on)." ;;
+      *) die "./pigeon autostart on|off" ;;
+    esac ;;
+  *) usage; exit 1 ;;
+esac
