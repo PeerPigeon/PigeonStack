@@ -21,7 +21,29 @@ cd PigeonStack
   for UDP ports (UPnP).
 - `--dir <folder>`: where the repos, data and logs go. Default: the folder that holds `PigeonStack`.
 
-It takes about a minute, writes `.env`, clones `freertc` and `PigeonFS`, and starts both in the background.
+It takes about a minute and starts both services in the background.
+
+## What it does to this machine
+
+With `--yes --local`, as checked on Linux (read `pigeon`, one bash script, to confirm):
+
+- No `sudo`, nothing installed system-wide, nothing set to start at login.
+- Downloads `freertc` and `PigeonFS` from github.com/PeerPigeon and their npm packages. Only when this
+  machine has no Node 22.5 or later: Node 22, through nvm, into `nvm/` beside them.
+- Writes only `.env` and `.autostart-off` in `PigeonStack`, and `PigeonStack-repos`, `PigeonStack-data`
+  and `PigeonStack-logs` beside it (or in `--dir`).
+- Listens on TCP 8788 (relay), TCP 5173 (PigeonFS's page) and UDP 9443 (relay), on all interfaces.
+- Outgoing: when it starts, the relay reads the public list of relays (`_relays.peer.ooo`) through
+  cloudflare-dns.com and dns.google. No other outside connection was seen.
+
+## Remove it
+
+```
+./pigeon down
+cd .. && rm -rf PigeonStack PigeonStack-repos PigeonStack-data PigeonStack-logs
+```
+
+Also `nvm/` there if this installed Node, and `./pigeon autostart off` first if autostart was turned on.
 
 ## Verify
 
