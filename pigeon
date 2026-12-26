@@ -6,7 +6,8 @@
 #                            time it asks what to run and where; --yes (or no terminal) takes the
 #                            recommended answers; --dir says which folder everything goes in; --local keeps
 #                            it to this machine and its network (no federation, no router changes)
-#   ./pigeon check           OK or FAIL for each service; exits 0 only when all that should run answer
+#   ./pigeon check           OK or FAIL for each service, and for a record that must outlive its writer
+#                            (a peer writes it and leaves, a new peer reads it back); exit 0 only when all pass
 #   ./pigeon status          each service, the address on the network, the links
 #   ./pigeon logs [relay|pigeonfs|pigeonai|mail]   follow a service's log (relay and pigeonfs when none is named)
 #   ./pigeon update          pull the repos (and this one), restart the services
@@ -27,7 +28,7 @@ AI_LABEL=ooo.peer.pigeonstack.pigeonai
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
 die() { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,21p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # The first time: where everything goes (the repos and every service's data). On a Mac, external drives
 # come first, largest first, then the home folder; on Linux, real filesystems this user can write to.
@@ -549,6 +550,17 @@ stack_status() {
   echo "Mail bridge: $(mail_state)"
   echo "Logs: $(logs_dir)"
 }
+# One peer writes a record and leaves; a second, new peer reads it back. Each is its own process, so each
+# has a new identity. 'peerpigeon' is the copy PigeonFS installed (the script is read from stdin there).
+storage_round_trip() {
+  node=$(find_node); [ -x "$node" ] || return 1
+  key="check/$(date +%s)-$$"; token="$$-$RANDOM-$RANDOM"
+  log="$(logs_dir)/check-storage.log"; mkdir -p "$(logs_dir)"; : > "$log"
+  for mode in put get; do
+    ( cd "$GITPIGEON/PigeonFS" && "$node" --input-type=module - "$mode" "$key" "$token" < "$STACK_DIR/check-storage.mjs" ) >> "$log" 2>&1 || return 1
+  done
+}
+
 # OK or FAIL for each part that should run, waiting up to a minute for one that has just started.
 # Exits 0 only when every one answers.
 stack_check() {
@@ -564,6 +576,15 @@ stack_check() {
   if [ "$PIGEONFS_ON" = yes ]; then
     if svc_running pigeonfs && waits pigeonfs_answers; then ok "pigeonfs   https://127.0.0.1:5173/"; else bad "pigeonfs   not answering on port 5173 (./pigeon up starts it; its log: $(logs_dir)/pigeonfs.log)"; fi
   else echo "OFF   pigeonfs   (PIGEONFS_ON=no)"; fi
+  # The point of the storage server: a record outlives the peer that wrote it. One peer writes a record and
+  # leaves; a new peer, with a new identity, joins and reads it back.
+  if [ "$PIGEONFS_ON" = yes ] && [ "$RELAY_ON" = yes ]; then
+    if [ $failed = 0 ]; then
+      t0=$(date +%s)
+      if storage_round_trip; then ok "storage    a record one peer wrote was read back by a new peer after the writer left ($(( $(date +%s) - t0 )) s)"
+      else bad "storage    $(tail -n 1 "$(logs_dir)/check-storage.log" 2>/dev/null) (its log: $(logs_dir)/check-storage.log)"; fi
+    else bad "storage    not tried: the relay or PigeonFS is not answering"; fi
+  elif [ "$PIGEONFS_ON" = yes ]; then echo "SKIP  storage    (no relay here to reach PigeonFS through: RELAY_ON=no)"; fi
   if [ "$PIGEONAI_ON" = on ]; then
     if [ -n "$(ai_state)" ]; then ok "pigeonai   running"; else bad "pigeonai   not running (its log: $(ai_log))"; fi
   else echo "OFF   pigeonai   (PIGEONAI_ON=off)"; fi

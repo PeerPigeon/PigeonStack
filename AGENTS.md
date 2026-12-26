@@ -29,16 +29,19 @@ It takes about a minute, writes `.env`, clones `freertc` and `PigeonFS`, and sta
 ./pigeon check
 ```
 
-Success is exit code 0 and:
+It takes about half a minute. Success is exit code 0 and:
 
 ```
 OK    relay      http://127.0.0.1:8788/health
 OK    pigeonfs   https://127.0.0.1:5173/
+OK    storage    a record one peer wrote was read back by a new peer after the writer left (24 s)
 OFF   pigeonai   (PIGEONAI_ON=off)
 OFF   mail       (no MAIL_APP in .env)
 ```
 
-`OFF` is correct for PigeonAI and mail. Any `FAIL` line names the log to read.
+The `storage` line is the real test: one peer writes a record and leaves, then a new peer with a new
+identity joins and reads it back from the storage server. `OFF` is correct for PigeonAI and mail. Any
+`FAIL` line names the log to read.
 
 ## Prove an app can use it (optional)
 
@@ -63,7 +66,7 @@ and `sessionId` both match. Building an app: https://docs.peerpigeon.io/guide/qu
 | Command | What it does |
 | --- | --- |
 | `./pigeon up` | set up what is missing and start (safe to run again) |
-| `./pigeon check` | `OK`/`FAIL` per service, exit 0 when all answer |
+| `./pigeon check` | `OK`/`FAIL` per service and for a stored record read back by a new peer; exit 0 when all pass |
 | `./pigeon status` | addresses and links for people |
 | `./pigeon restart` | after editing `.env` |
 | `./pigeon update` | pull the repos and restart |
@@ -91,6 +94,7 @@ These change something outside the machine or need the user's own account. Never
 | What you see | Do this |
 | --- | --- |
 | `Not set up yet` | `./pigeon up --yes --local` |
+| `FAIL storage` right after `up` | PigeonFS may still be linking to the relay: run `./pigeon check` once more, then read the log it names |
 | `FAIL relay` or `FAIL pigeonfs` | read the log it names; a port in use (8788, 5173) means another copy runs: `./pigeon down`, then `./pigeon up` |
 | `Could not clone` | no route to github.com; fix the network and run `./pigeon up` again |
 | `npm ci failed` | read the lines above it, then `./pigeon up` again (it resumes) |

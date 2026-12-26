@@ -99,7 +99,8 @@ run asks for the rest (claim, name, autostart).
 ## Use
 
 ```
-./pigeon check                   OK or FAIL for each service (exit 0 when all answer)
+./pigeon check                   OK or FAIL for each service, and for a record one peer writes and a new
+                                 peer reads back after the writer has left (exit 0 when all pass)
 ./pigeon status                  each service, the address on the network, the links
 ./pigeon logs [relay|pigeonfs]   follow a service's log
 ./pigeon update                  pull the repos and this one, restart
@@ -139,6 +140,7 @@ console: **Apps → the app → Stored data**. Cleared records are moved aside o
 - `pigeon`: the command (macOS's own bash 3.2 runs it).
 - `.env.example`: the settings, copied to `.env` the first time.
 - `mail/`: the mail bridge (not public yet: off).
+- `check-storage.mjs`: the two peers `./pigeon check` runs to write a record and read it back.
 - `AGENTS.md`: the short path for AI agents.
 
 ## License
