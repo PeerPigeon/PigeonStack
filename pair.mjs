@@ -33,8 +33,10 @@ if (!machine || !ownerFiles.length) { console.error('pair.mjs <machine name> <ow
 
 // The PeerPigeon apps' accounts (the namespace and domain id.peer.ooo uses).
 const NAMESPACE = 'pigeon-chess', DOMAIN = 'peer.ooo'
-// This machine's relay first (when it runs one), then PeerPigeon's own bootstrap relays.
-const relays = relay ? [relay] : ['ws://127.0.0.1:8788/ws', ...DEFAULT_SIGNALING_SERVERS]
+// The pairing room is met on PeerPigeon's own bootstrap relays, the same ones the page starts from, and no
+// others: with this machine's relay first, a relay not in the federation (mesh mode behind a router) kept
+// the machine where the page never looked (Dec 26: "the page never sends back to terminal").
+const relays = relay ? [relay] : [...DEFAULT_SIGNALING_SERVERS]
 const MINUTES = 10
 
 /** What the page signs (id.peer.ooo, src/pair.js): the same text, field for field. */
@@ -45,11 +47,12 @@ const link = `${site}#pair=${room}&name=${encodeURIComponent(machine)}`
 
 const node = new PeerPigeonNode({
   networkId: 'pigeonstack-pair', sessionId: room,
-  signalingServer: relays[0], signalingServers: relays.slice(1), automaticSignalingServer: !relay,
+  signalingServer: relays[0], signalingServers: relays.slice(1), automaticSignalingServer: false,
   minPeers: 0, maxPeers: 3, storage: {},
 })
 await node.start()
-// The account records: the PeerPigeon apps' mesh, where the storage servers keep them.
+// The account records: the PeerPigeon apps' mesh, where the storage servers keep them (any relay PeerPigeon
+// finds, a federated local one included).
 const accountsNode = new PeerPigeonNode({
   networkId: 'pigeonchess', sessionId: 'global',
   signalingServer: relays[0], signalingServers: relays.slice(1), automaticSignalingServer: !relay,
