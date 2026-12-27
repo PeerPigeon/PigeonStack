@@ -12,7 +12,7 @@
 //
 //   node pair.mjs <machine name> <owner file> [<owner file>...] [--yes] [--no-open] [--relay ws://...]
 // It is read from stdin with the PigeonFS repo as the working folder, so the packages are PigeonFS's own.
-import { PeerPigeonNode, DEFAULT_SIGNALING_SERVERS } from 'peerpigeon'
+import { PeerPigeonNode, DEFAULT_SIGNALING_SERVERS, discoverSignalingRelays } from 'peerpigeon'
 import { verifyMessage } from 'unsea'
 import { verifyAccountRecord } from 'pigeonidp/records'
 import { createAccountStore } from 'pigeonidp/accounts'
@@ -36,14 +36,20 @@ const NAMESPACE = 'pigeon-chess', DOMAIN = 'peer.ooo'
 // The pairing room is met on PeerPigeon's own bootstrap relays, the same ones the page starts from, and no
 // others: with this machine's relay first, a relay not in the federation (mesh mode behind a router) kept
 // the machine where the page never looked (Dec 26: "the page never sends back to terminal").
-const relays = relay ? [relay] : [...DEFAULT_SIGNALING_SERVERS]
+// The federated relays on machines (a wss name in the DNS directory; not this machine's own) come first,
+// so a pairing still works when the cloud relays are over their daily limit (Dec 27: every one answered
+// Cloudflare's Error 1027 and the page never found the machine). The relay used goes in the link, and the
+// page meets the machine there.
+const ownRelay = await fetch('http://127.0.0.1:8788/health', { signal: AbortSignal.timeout(1500) }).then((r) => r.json()).then((h) => h.node_id).catch(() => null)
+const onMachines = relay ? [] : (await discoverSignalingRelays({ bootstrapServer: DEFAULT_SIGNALING_SERVERS[0], fallbackServers: DEFAULT_SIGNALING_SERVERS.slice(1), timeoutMs: 5000 }).catch(() => []))
+  .filter((r) => r.kind === 'local' && !r.tunnelOnly && /^wss:\/\//.test(r.url) && !/\/t\//.test(r.url) && r.nodeId !== ownRelay).map((r) => r.url)
+const relays = relay ? [relay] : [...new Set([...onMachines, ...DEFAULT_SIGNALING_SERVERS])]
 const MINUTES = 10
 
 /** What the page signs (id.peer.ooo, src/pair.js): the same text, field for field. */
 const pairText = ({ room, machine, alias, pub, at }) => ['pigeonstack-pair', 1, room, machine, alias, pub, at].join('|')
 
 const room = randomBytes(16).toString('hex')
-const link = `${site}#pair=${room}&name=${encodeURIComponent(machine)}`
 
 const node = new PeerPigeonNode({
   networkId: 'pigeonstack-pair', sessionId: room,
@@ -51,6 +57,10 @@ const node = new PeerPigeonNode({
   minPeers: 0, maxPeers: 3, storage: {},
 })
 await node.start()
+// The relay this machine is on, for the page (a wss one only: a page can't open anything else).
+let on = ''
+for (let i = 0; i < 40 && !on; i++) { const u = node.currentRelay?.() ?? ''; if (u) on = u; else await new Promise((r) => setTimeout(r, 250)) }
+const link = `${site}#pair=${room}&name=${encodeURIComponent(machine)}${/^wss:\/\//.test(on) ? `&relay=${encodeURIComponent(on)}` : ''}`
 // The account records: the PeerPigeon apps' mesh, where the storage servers keep them (any relay PeerPigeon
 // finds, a federated local one included).
 const accountsNode = new PeerPigeonNode({
