@@ -21,7 +21,7 @@ bridge, but both are off and neither is for general use until those repos are pu
 - **Everything in one place.** The repos, every service's data and the logs go in the folder or drive
   you pick.
 - **Yours in the console.** [console.peerpigeon.io](https://console.peerpigeon.io) shows the relay and the
-  storage server as yours, with their numbers, once you claim them (below).
+  storage server as yours, with their numbers, once you pair them with your account (below).
 
 ## How it runs
 
@@ -56,20 +56,22 @@ Needs `git`, `curl`, `bash` and Node 22.5 or later (installed beside the repos w
      network (a router forwards a port to one machine, so the second takes 9444/udp and 8444);
    - whether to run PigeonFS (recommended), and the most it keeps (10 GB unless you say; 0 for no limit);
    - whether to run a PigeonAI server and a mail bridge: answer no (Enter), they are not public yet;
-   - your console account key, to claim it (step 2; Enter to do it later);
+   - whether to pair it with your account once it is up (step 2);
    - whether to name the relay once it is up (step 3), and to start it by itself (step 4).
 
    It writes `.env` (change it later, then `./pigeon restart`), clones the repos of what runs, starts it, and
    ends with what is left for you (ports to open).
 
-2. **Make them yours.** In [console.peerpigeon.io](https://console.peerpigeon.io), sign in, open **Relays →
-   Add a relay** and copy your account key, then:
+2. **Make them yours.**
 
    ```
-   ./pigeon claim <your account key>
+   ./pigeon pair
    ```
 
-   The relay and PigeonFS now answer to your account: press **Refresh** in the console.
+   It opens a page on id.peer.ooo (on a machine with no screen, or over SSH, it prints the link to open on
+   any device). Sign in there with a passkey, or your phone, and pick the account; then confirm in the
+   terminal. The relay and PigeonFS now answer to that account: press **Refresh** in the console.
+   (`./pigeon claim <account key>` does the same with the key the console shows under Relays → Add a relay.)
 
 3. **Give the relay a name** (so the console, and any https page, can reach it over wss://):
 
@@ -94,7 +96,7 @@ Any Linux server with `git`, `curl` and `bash` runs it natively (Node 22.5 or la
 to the repos if missing). A VPS has a public address and no router to ask, so open these in the
 provider's firewall instead: TCP 8788 (the relay), UDP 9443 (browsers' direct connections), TCP 8443 (its
 wss name, after `./pigeon name`) and, for its page, TCP 5173. Then `./pigeon up`: its first
-run asks for the rest (claim, name, autostart).
+run asks for the rest (pairing, name, autostart).
 
 ## Use
 
@@ -106,7 +108,8 @@ run asks for the rest (claim, name, autostart).
 ./pigeon update                  pull the repos and this one, restart
 ./pigeon restart                 restart the services
 ./pigeon down                    stop them
-./pigeon claim <key> | --remove  the relay and PigeonFS are yours in the console, or nobody's
+./pigeon pair                    the relay and PigeonFS become your account's (sign in on a web page)
+./pigeon claim <key> | --remove  the same with the console's account key, or nobody's
 ./pigeon name [--domain d]       a name and certificate for the relay
 ```
 

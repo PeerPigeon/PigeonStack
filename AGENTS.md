@@ -93,6 +93,7 @@ and `sessionId` both match. Building an app: https://docs.peerpigeon.io/guide/qu
 | `./pigeon restart` | after editing `.env` |
 | `./pigeon update` | pull the repos and restart |
 | `./pigeon down` | stop everything |
+| `./pigeon pair` | make it the user's in the console (they sign in on a web page; ask first) |
 
 Do not use `./pigeon logs`: it follows the log and never returns. Read the files in the `PigeonStack-logs`
 folder (`./pigeon status` prints its path), e.g. `tail -n 50 <logs>/relay.log`.
@@ -104,6 +105,8 @@ These change something outside the machine or need the user's own account. Never
 - **Going public**: remove `RELAY_FEDERATION=off` and `PIGEONFS_ICE_PORTS=off` from `.env`, then
   `./pigeon restart`. PigeonFS then asks the router for UDP 9445-9564. The relay asks the router for
   nothing unless `.env` has `RELAY_FEDERATION=full` (then: TCP 8788 and UDP 9443).
+- **`./pigeon pair`**: the user signs in on the page it opens or prints (id.peer.ooo) and confirms in the
+  terminal. It waits up to 10 minutes for them.
 - **`./pigeon claim <account key>`**: the user copies the key from console.peerpigeon.io (Relays → Add a
   relay). Never print, log or store the key anywhere else.
 - **`./pigeon name`**: needs the user's Cloudflare account and opens a browser.

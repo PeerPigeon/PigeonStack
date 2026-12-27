@@ -14,7 +14,9 @@
 #   ./pigeon restart         restart the services
 #   ./pigeon down            stop them
 #   ./pigeon autostart on|off   start it all when you log in (macOS) or when the machine starts (Linux, systemd)
-#   ./pigeon claim <account key>   the relay and PigeonFS are yours in console.peerpigeon.io (the key it shows)
+#   ./pigeon pair            the relay and PigeonFS become yours in console.peerpigeon.io: sign in on a web page
+#                            (id.peer.ooo, a passkey or your phone), on this machine or any other
+#   ./pigeon claim <account key>   the same, with the key console.peerpigeon.io shows (no sign-in here)
 #   ./pigeon claim --remove        nobody's
 #   ./pigeon name [--domain example.com]   a name and certificate for the relay (wss://), on your own domain
 #
@@ -28,7 +30,7 @@ AI_LABEL=ooo.peer.pigeonstack.pigeonai
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
 die() { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # The first time: where everything goes (the repos and every service's data). On a Mac, external drives
 # come first, largest first, then the home folder; on Linux, real filesystems this user can write to.
@@ -81,7 +83,7 @@ set_env() {
     END { if (!done) print k "=" v }' "$STACK_DIR/.env" > "$STACK_DIR/.env.tmp" && mv "$STACK_DIR/.env.tmp" "$STACK_DIR/.env"
 }
 # What the first run said to do once the services are up (claim is done at once).
-FIRST_NAME="" FIRST_AUTOSTART=""
+FIRST_NAME="" FIRST_AUTOSTART="" FIRST_PAIR=""
 
 first_run() {
   if [ -z "$YES" ] && ! has_tty; then
@@ -154,18 +156,12 @@ EOF
     mpost=$(ask "  Who gets postmaster@ and abuse@ (a Loft name; Enter: nobody)" "")
   fi
 
-  key=""
   if [ -z "$YES" ]; then
     echo
     say "Yours in the console"
-    echo "Claiming makes the relay and PigeonFS yours in console.peerpigeon.io$([ "$mail" = yes ] && echo ', and you the mail bridge'"'"'s admin')."
-    echo "Your account key: console.peerpigeon.io → sign in → Relays → Add a relay."
-    while :; do
-      key=$(ask "Your account key (Enter: later, with ./pigeon claim)" "")
-      [ -z "$key" ] && break
-      printf '%s' "$key" | grep -Eq '^[A-Za-z0-9_-]{20,100}\.[A-Za-z0-9_-]{20,100}$' && break
-      echo "That isn't an account key: copy the one the console shows."
-    done
+    echo "Pairing makes the relay and PigeonFS yours in console.peerpigeon.io$([ "$mail" = yes ] && echo ', and you the mail bridge'"'"'s admin'):"
+    echo "you sign in on a web page (a passkey, or your phone) once PigeonStack is up."
+    if ask_yes "Pair it with your account once it is up?" Y; then FIRST_PAIR=1; fi
     if [ "$relay" = yes ]; then
       echo "A name gives the relay wss:// (on your domain, with a certificate), so https pages like the console reach it."
       echo "It needs your own FreeRTC Worker on Cloudflare and a domain there, and logs in to Cloudflare in a browser."
@@ -198,13 +194,6 @@ EOF
     set_env MAIL_ALIAS "$mhost"
     [ -n "$mpost" ] && set_env MAIL_POSTMASTER "$mpost"
   fi
-  if [ -n "$key" ]; then
-    now=$(($(date +%s) * 1000))
-    for d in "$data/relay" "$data/pigeonfs"; do
-      mkdir -p "$d"
-      ( umask 077; printf '{\n  "v": 1,\n  "owner": "%s",\n  "at": %s\n}\n' "$key" "$now" > "$d/owner.json" )
-    done
-  fi
 
   echo
   say "PigeonStack goes in $drive:"
@@ -216,7 +205,7 @@ EOF
   [ "$pfs" = yes ] || echo "  PigeonFS   no"
   [ "$ai" = off ] && echo "  PigeonAI   no" || echo "  PigeonAI   yes"
   [ "$mail" = yes ] && echo "  mail       $mdomain, through $mhost" || echo "  mail       no"
-  [ -n "$key" ] && echo "  claimed    yes" || echo "  claimed    not yet (./pigeon claim <key>)"
+  [ -n "$FIRST_PAIR" ] && echo "  paired     once it is up" || echo "  paired     not yet (./pigeon pair)"
   echo "  (settings: $STACK_DIR/.env; change them there later, then ./pigeon restart)"
   echo
 }
@@ -245,7 +234,8 @@ after_first_run() {
     echo "  Then turn on each address in console.peerpigeon.io → Mail."
   fi
   if [ -n "$FIRST_NAME" ]; then "$0" name || warn "The relay wasn't named: ./pigeon name, when you are ready."; fi
-  [ -f "$PIGEONFS_DATA/owner.json" ] || [ -f "$RELAY_DATA/owner.json" ] || echo "- Claim it: ./pigeon claim <your account key> (console.peerpigeon.io → Relays → Add a relay)."
+  if [ -n "$FIRST_PAIR" ]; then "$0" pair || warn "Not paired yet: ./pigeon pair, when you are ready."; fi
+  [ -f "$PIGEONFS_DATA/owner.json" ] || [ -f "$RELAY_DATA/owner.json" ] || echo "- Make it yours in the console: ./pigeon pair (sign in on a web page, with a passkey or your phone)."
   [ -f "$STACK_DIR/.autostart-off" ] && echo "- Start it by itself after a restart: ./pigeon autostart on"
   echo "- ./pigeon check says whether each part answers; ./pigeon status shows the links."
 }
@@ -730,6 +720,15 @@ case "$cmd" in
     ( cd "$GITPIGEON/$RELAY_REPO" && FREERTC_DATA_DIR="$RELAY_DATA" "$node" bin/freertc.mjs name "$@" ) || exit 1
     say "Restarting the relay so it serves its name"
     exec "$0" restart ;;
+  pair)
+    # A one-time pairing room; id.peer.ooo signs "pair this machine" with the account picked there (pair.mjs).
+    # The relay and PigeonFS read their owner from owner.json on each ask: no restart.
+    node=$(find_node); [ -x "$node" ] || die "No Node here yet: ./pigeon up first"
+    [ -d "$GITPIGEON/PigeonFS/node_modules" ] || die "PigeonFS isn't installed: ./pigeon up first"
+    name=$(hostname -s 2>/dev/null || hostname)
+    shift
+    ( cd "$GITPIGEON/PigeonFS" && "$node" --input-type=module - "$name" "$RELAY_DATA/owner.json" "$PIGEONFS_DATA/owner.json" ${1+"$@"} < "$STACK_DIR/pair.mjs" ) || exit 1
+    if [ -n "${MAIL_APP:-}" ]; then say "The mail bridge takes its admin from this too: restarting it"; mail_up; fi ;;
   claim)
     # The relay and PigeonFS read their owner from owner.json in their data folders, on each ask: no restart.
     key="${2:-}"
