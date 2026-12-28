@@ -43,15 +43,28 @@ open, on any network):
 ./pigeon sendmail example.com
 ```
 
-From then on mail programs there send to `127.0.0.1` port `2587`, with the person's PigeonIdP name and
-password: the ones they log in to PigeonOS or Loft with. `mail/sender.mjs` takes the mail, on that machine only,
-and opens the account with the password there: the password never leaves the machine. It signs the mail as the
-account, seals it to the bridge and puts it in the bridge's box on the storage servers; the bridge sends it, and
+From then on, on PigeonOS, `sendmail` sends as the account that is logged in. No name, no password, no options, so
+a script or an AI running as that user can send:
+
+```
+printf 'Subject: Hello\n\nHello\n' | sendmail someone@example.net
+```
+
+(In a new terminal: the command sets `SMTPHOST` for new shells, which is where BusyBox's sendmail sends.)
+
+`mail/sender.mjs` takes the mail on `127.0.0.1` port `2587`, on that machine only. A program run by the user it
+runs as needs no login: PigeonOS leaves the logged-in account in a file only that user can read, and the kernel
+says whose connection it is. Programs run by other users, and accounts not logged in there, log in with a
+PigeonIdP name and password; it opens the account with the password there, and the password never leaves the
+machine. It signs the mail as the account, seals it to the bridge and puts it in the bridge's box on the storage servers; the bridge sends it, and
 the program gets the bridge's answer. The storage servers see neither the mail nor who it is from. It keeps
 nothing. A mail password (below) works there too, for a program that shouldn't be given the account's. `./pigeon sendmail off` turns it off.
 
-sendmail (BusyBox's, as on Alpine; `export SMTPHOST=127.0.0.1:2587` saves the `-S`). This asks for the password,
-so it is in no history and no list of processes, as it would be with `-ap`:
+For the logged-in account, neomutt needs `set smtp_url="smtp://127.0.0.1:2587/"` and the `set from` and `ssl`
+lines below, and nothing else.
+
+With a login, sendmail. This asks for the password, so it is in no history and no list of processes, as it would
+be with `-ap`:
 
 ```
 read -rsp 'Password: ' P; printf 'Subject: Hello\n\nHello\n' | sendmail -S 127.0.0.1:2587 -f ann@example.com -amLOGIN someone@example.net 4< <(printf 'ann\n%s\n' "$P")

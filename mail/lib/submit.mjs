@@ -58,15 +58,16 @@ const refuse = (code, text) => Object.assign(new Error(text), { responseCode: co
  * smtp-server's options for the submission port. check(alias, password): false, or what to hand send() with
  * that person's mail (it may take its time; it throws when it can't tell). send(alias, raw, rcpts, checked):
  * delivers, and resolves to { error } or { delivered, failed: [{ to, error }], later }. tls null: for a port
- * on this machine only, where there is no line to listen in on.
+ * on this machine only, where there is no line to listen in on. known(session): who a program that gives no
+ * login is anyway, as { alias, checked }, or null (then it has to log in).
  */
-export function submissionOptions({ domain, host, tls, maxBytes, check, limiter = createLimiter(), aliasOf, send, log = () => {}, wrong = "5.7.8 Wrong name or mail password (Mail in Loft makes one; the account's own password isn't it)" }) {
+export function submissionOptions({ domain, host, tls, maxBytes, check, limiter = createLimiter(), aliasOf, send, known = null, log = () => {}, wrong = "5.7.8 Wrong name or mail password (Mail in Loft makes one; the account's own password isn't it)" }) {
   const own = (s) => `${s.user}@${domain}`;
   const checked = new Map(); // a connection -> what check() said of its login
   return {
     name: host,
     banner: 'PeerPigeon mail bridge',
-    authOptional: false,
+    authOptional: !!known,
     allowInsecureAuth: !tls, // else no login is taken before STARTTLS
     authMethods: ['PLAIN', 'LOGIN'],
     size: maxBytes,
@@ -91,6 +92,12 @@ export function submissionOptions({ domain, host, tls, maxBytes, check, limiter 
     },
     onClose(session) { checked.delete(session.id); },
     onMailFrom(address, session, cb) {
+      if (!session.user) {
+        const who = known?.(session);
+        if (!who) return cb(refuse(530, '5.7.0 Log in first: no PigeonOS account is logged in for this user'));
+        session.user = who.alias;
+        checked.set(session.id, who.checked);
+      }
       // What is delivered always says the person's own address, whatever is given here: sendmail without -f
       // guesses one from the machine's name (ann@laptop, or ann@example.com@laptop). Somebody else's address
       // on this domain isn't a guess, and is refused; so is one in the message's From (the bridge's check).

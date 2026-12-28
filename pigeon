@@ -414,6 +414,17 @@ sender_up() {
   )
   say "Mail programs on this machine: started, 127.0.0.1 port ${MAIL_SEND_PORT:-2587}, as name@$MAIL_SEND_DOMAIN"
 }
+# BusyBox's sendmail (Alpine, PigeonOS) sends to $SMTPHOST: set for this user's new shells, so plain sendmail
+# works. The lines are marked, and only marked ones are taken out.
+busybox_sendmail() { case "$(readlink -f "$(command -v sendmail 2>/dev/null)" 2>/dev/null)" in */busybox) return 0 ;; *) return 1 ;; esac; }
+smtphost_lines() { # smtphost_lines "export ..." | ""
+  mark="# PigeonStack: ./pigeon sendmail"
+  for f in "$HOME/.profile" "$HOME/.bashrc"; do
+    [ -n "$1" ] || [ -f "$f" ] || continue
+    rest=$(grep -vF "$mark" "$f" 2>/dev/null || true)
+    { [ -z "$rest" ] || printf '%s\n' "$rest"; [ -z "$1" ] || printf '%s %s\n' "$1" "$mark"; } > "$f"
+  done
+}
 sender_ready() { grep -q 'Mail programs on this machine can send' "$(sender_log)" 2>/dev/null; }
 sender_state() {
   if ! pgrep -f "$STACK_DIR/mail/sender.mjs" >/dev/null; then echo "not running (./pigeon logs sendmail)"
@@ -753,7 +764,7 @@ case "$cmd" in
     # Only the sender starts, stops or changes: the other services run on as they are.
     d=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')
     case "$d" in
-      off) set_env MAIL_SEND_DOMAIN ""; sender_down; say "Mail programs on this machine: off."; exit 0 ;;
+      off) set_env MAIL_SEND_DOMAIN ""; sender_down; smtphost_lines ""; say "Mail programs on this machine: off."; exit 0 ;;
       *@*|"") die "./pigeon sendmail <domain>|off   (the part after the @)" ;;
     esac
     printf '%s' "$d" | grep -Eq '^[a-z0-9-]+(\.[a-z0-9-]+)+$' || die "Not a domain: $d"
@@ -762,11 +773,13 @@ case "$cmd" in
     echo "Waiting for the mesh (the first time can take a couple of minutes)"
     for _ in $(seq 1 180); do sender_ready && break; sleep 1; done
     sender_ready || die "Not up yet: ./pigeon logs sendmail"
-    say "Ready. With the name and password you log in to PigeonOS or Loft with (it asks for the password):"
-    cat <<EOT
-  read -rsp 'Password: ' P; printf 'Subject: Hello\n\nHello\n' | sendmail -S 127.0.0.1:${MAIL_SEND_PORT:-2587} -f NAME@$d -amLOGIN someone@example.net 4< <(printf 'NAME\n%s\n' "\$P")
-EOT
-    ;;
+    say "Ready."
+    if busybox_sendmail; then
+      smtphost_lines "export SMTPHOST=127.0.0.1:${MAIL_SEND_PORT:-2587}"
+      echo "In a new terminal, as the account logged in on PigeonOS (no name, no password):"
+      echo "  printf 'Subject: Hello\n\nHello\n' | sendmail someone@example.net"
+    fi
+    echo "Other programs, and accounts not logged in here: mail/README.md" ;;
   name)
     # A name and a Let's Encrypt certificate for this relay on your domain (freertc's `name`, kept by your
     # FreeRTC Worker): then it also serves wss:// on RELAY_TLS_PORT, which https pages (the console) can
