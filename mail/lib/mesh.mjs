@@ -45,17 +45,17 @@ export async function loadAccount(dir, alias) {
   return saved;
 }
 
-export async function startMesh({ signal, log = console.log }) {
+export async function startMesh({ signal, log = console.log, session = 'bridge' }) {
   await installWebRtc();
   const { PeerPigeonNode } = await import('peerpigeon');
   const node = new PeerPigeonNode({
     ...(signal ? { signalingServer: signal, automaticSignalingServer: false } : {}),
     networkId: 'pigeonmail',
-    sessionId: 'bridge',
+    sessionId: session,
     crypto: {},
     // The servers push a change to a room's watchers for these keys: Loft's app messages (m/), and the
     // admin's grants and keys (g/, admin) and the bridge's own records (ask/, info).
-    storage: { dbName: 'pigeonmail-bridge', replicate: ['m/', 'g/', 'admin', 'ask/', 'info'] },
+    storage: { dbName: `pigeonmail-${session}`, replicate: ['m/', 'g/', 'admin', 'ask/', 'info'] },
   });
   node.on?.('error', (e) => log(`PeerPigeon: ${e?.message ?? e}`));
   await node.start();
@@ -68,7 +68,7 @@ export async function startMesh({ signal, log = console.log }) {
   while (probe.serverCount() === 0 && Date.now() < until) await new Promise((r) => setTimeout(r, 500));
   const linked = probe.serverCount() > 0;
   await probe.close().catch(() => {});
-  if (!linked) { await node.destroy().catch(() => {}); throw new Error(`No storage server linked through ${signal} in 10 minutes`); }
+  if (!linked) { await node.destroy().catch(() => {}); throw new Error(`No storage server linked through ${signal ?? 'the public relays'} in 10 minutes`); }
   const accounts = createAccountStore({ open });
   return {
     node,

@@ -30,6 +30,7 @@ import { domainOf, deliverDomain, signDkim, RETRY_MS } from './lib/outbound.mjs'
 import { loadAccount, startMesh, claimName } from './lib/mesh.mjs';
 import { adminOf, openBridgeRoom, watchGrants } from './lib/grants.mjs';
 import { createPasswords, submissionOptions } from './lib/submit.mjs';
+import { receiveSends } from './lib/over.mjs';
 import { aliasOf, headerBlock, fromAddresses, withoutBcc, withFrom, withHeaders, envelopeOf, authVerdict } from './lib/mailtext.mjs';
 
 const env = process.env;
@@ -226,7 +227,8 @@ server.listen(config.port, '0.0.0.0', () => log(`Taking mail for @${config.domai
 
 // ------------------------------------------------------------------ out: what Mail hands the bridge
 
-const assembler = createAssembler({ maxParts: Math.ceil((config.maxBytes * 1.4) / (44 * 1024)) + 1 });
+const MAX_PARTS = Math.ceil((config.maxBytes * 1.4) / (44 * 1024)) + 1;
+const assembler = createAssembler({ maxParts: MAX_PARTS });
 const sentToday = new Map();
 const queue = [];
 
@@ -280,13 +282,14 @@ async function sendOut(alias, id, raw, first) {
 
 // ------------------------------------------------------------------ out: mail programs, with a login
 
+const login = (alias, password) => passwords.check(alias, password) && isOn(alias);
+async function sendAs(alias, id, raw, rcpt) {
+  const r = await deliver(alias, id, withFrom(raw, `${alias}@${config.domain}`), rcpt);
+  return r.error ? r : { delivered: r.delivered, failed: r.failed, later: r.retry.length };
+}
 const submit = config.submitPort && tls ? new SMTPServer(submissionOptions({
-  domain: config.domain, host: config.host, tls, maxBytes: config.maxBytes, passwords, isOn, aliasOf, log,
-  async send(alias, raw, rcpt) {
-    const id = newId();
-    const r = await deliver(alias, id, withFrom(raw, `${alias}@${config.domain}`), rcpt);
-    return r.error ? r : { delivered: r.delivered, failed: r.failed, later: r.retry.length };
-  },
+  domain: config.domain, host: config.host, tls, maxBytes: config.maxBytes, aliasOf, log, check: login,
+  send: (alias, raw, rcpt) => sendAs(alias, newId(), raw, rcpt),
 })) : null;
 submit?.on('error', (e) => log(`Mail programs: ${e.code === 'EACCES' || e.code === 'EADDRINUSE' ? `port ${config.submitPort} can't be used (${e.code}): set MAIL_SUBMIT_PORT in .env` : e.message}`));
 submit?.listen(config.submitPort, '0.0.0.0', () => log(`Mail programs can send on port ${config.submitPort} (STARTTLS, name and mail password)`));
@@ -348,6 +351,12 @@ let busy = Promise.resolve();
 const take = (key, value) => { busy = busy.then(() => handle(key, value, box)).catch((e) => log(`inbox: ${e.message}`)); };
 box.on('change', (e) => { if (e.op === 'upsert' && e.record) take(e.key, e.record.value); });
 for (const r of await box.list('public').catch(() => [])) take(r.key, r.value);
+const sends = await receiveSends({
+  mesh, me, login, deliver: sendAs, maxParts: MAX_PARTS, log,
+  loadSeen: () => { try { return JSON.parse(readFileSync(file('sends.json'), 'utf8')); } catch { return {}; } },
+  saveSeen: (ids) => writeFileSync(file('sends.json'), JSON.stringify(ids)),
+});
+log('Mail programs on other machines can send over the mesh (sender.mjs there)');
 const on = [...enabled.keys()].filter(isOn).length;
 log(`Reading Mail's messages to "${me.alias}" (${on} address${on === 1 ? '' : 'es'} on)`);
 
@@ -360,6 +369,6 @@ if (config.checkOut) {
   s.once('error', (e) => log(`Port 25 out: ${e.code ?? e.message}`));
 }
 
-const stop = async () => { log('Stopping'); server.close(); submit?.close(); await box.close().catch(() => {}); await mesh.stop(); process.exit(0); };
+const stop = async () => { log('Stopping'); server.close(); submit?.close(); await sends.close(); await box.close().catch(() => {}); await mesh.stop(); process.exit(0); };
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);

@@ -55,20 +55,22 @@ export function createLimiter({ max = 10, windowMs = 15 * 60_000 } = {}) {
 const refuse = (code, text) => Object.assign(new Error(text), { responseCode: code });
 
 /**
- * smtp-server's options for the submission port. isOn(alias): the address is on. send(alias, raw, rcpts):
- * delivers, and resolves to { error } or { delivered, failed: [{ to, error }], later }.
+ * smtp-server's options for the submission port. check(alias, password): false, or what to hand send() with
+ * that person's mail (it may take its time; it throws when it can't tell). send(alias, raw, rcpts, checked):
+ * delivers, and resolves to { error } or { delivered, failed: [{ to, error }], later }. tls null: for a port
+ * on this machine only, where there is no line to listen in on.
  */
-export function submissionOptions({ domain, host, tls, maxBytes, passwords, limiter = createLimiter(), isOn, aliasOf, send, log = () => {} }) {
+export function submissionOptions({ domain, host, tls, maxBytes, check, limiter = createLimiter(), aliasOf, send, log = () => {} }) {
   const own = (s) => `${s.user}@${domain}`;
+  const checked = new Map(); // a connection -> what check() said of its login
   return {
     name: host,
     banner: 'PeerPigeon mail bridge',
     authOptional: false,
-    allowInsecureAuth: false, // no login is offered or taken before STARTTLS
+    allowInsecureAuth: !tls, // else no login is taken before STARTTLS
     authMethods: ['PLAIN', 'LOGIN'],
     size: maxBytes,
-    key: tls.key,
-    cert: tls.cert,
+    ...(tls ? { key: tls.key, cert: tls.cert } : { disabledCommands: ['STARTTLS'] }),
     maxClients: 50,
     socketTimeout: 120_000,
     onAuth(auth, session, cb) {
@@ -76,15 +78,18 @@ export function submissionOptions({ domain, host, tls, maxBytes, passwords, limi
       if (limiter.blocked(ip)) return cb(refuse(454, '4.7.0 Too many wrong logins: try again in 15 minutes'));
       const name = String(auth.username ?? '').trim().toLowerCase();
       const alias = aliasOf(name.includes('@') ? name : `${name}@${domain}`, domain);
-      const right = passwords.check(alias ?? '', auth.password);
-      if (!alias || !right || !isOn(alias)) {
-        limiter.fail(ip);
-        log(`login: refused from ${ip}`);
-        return cb(refuse(535, "5.7.8 Wrong name or mail password (Mail in Loft makes one; the account's own password isn't it)"));
-      }
-      limiter.ok(ip);
-      cb(null, { user: alias });
+      Promise.resolve(alias ? check(alias, auth.password) : false).then((right) => {
+        if (!right) {
+          limiter.fail(ip);
+          log(`login: refused from ${ip}`);
+          return cb(refuse(535, "5.7.8 Wrong name or mail password (Mail in Loft makes one; the account's own password isn't it)"));
+        }
+        limiter.ok(ip);
+        checked.set(session.id, right);
+        cb(null, { user: alias });
+      }).catch((e) => { log(`login: ${e.message}`); cb(refuse(454, `4.7.0 Try again later: ${e.message}`)); });
     },
+    onClose(session) { checked.delete(session.id); },
     onMailFrom(address, session, cb) {
       // What is delivered always says the person's own address, whatever is given here: sendmail without -f
       // guesses one from the machine's name (ann@laptop, or ann@example.com@laptop). Somebody else's address
@@ -103,7 +108,7 @@ export function submissionOptions({ domain, host, tls, maxBytes, passwords, limi
       stream.on('data', (c) => { size += c.length; if (size <= maxBytes) chunks.push(c); });
       stream.on('end', () => {
         if (stream.sizeExceeded || size > maxBytes) return cb(refuse(552, '5.3.4 Message too big'));
-        send(session.user, Buffer.concat(chunks), session.envelope.rcptTo.map((r) => r.address.toLowerCase())).then((r) => {
+        send(session.user, Buffer.concat(chunks), session.envelope.rcptTo.map((r) => r.address.toLowerCase()), checked.get(session.id)).then((r) => {
           if (r.error) return cb(refuse(550, `5.7.1 ${r.error}`));
           // Taken when anyone got it or will be tried again; what failed for some is said.
           if (!r.delivered.length && !r.later) return cb(refuse(554, `5.0.0 ${r.failed.map((f) => `${f.to}: ${f.error}`).join('; ').slice(0, 400)}`));

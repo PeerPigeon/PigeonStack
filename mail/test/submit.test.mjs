@@ -20,7 +20,7 @@ async function port(over = {}) {
   const passwords = createPasswords();
   assert.equal(passwords.set('bob', { salt, hash: passwordHash(salt, cleanPassword(PW)) }), true);
   const s = new SMTPServer(submissionOptions({
-    domain: 'example.com', host: 'mail.example.com', tls, maxBytes: 100_000, passwords, aliasOf, isOn: (a) => a === 'bob',
+    domain: 'example.com', host: 'mail.example.com', tls, maxBytes: 100_000, aliasOf, check: (a, pw) => passwords.check(a, pw) && a === 'bob',
     send: async (alias, raw, rcpt) => { sent.push({ alias, raw: raw.toString(), rcpt }); return { delivered: rcpt, failed: [], later: 0 }; }, ...over,
   }));
   await new Promise((r) => s.listen(0, '127.0.0.1', r));

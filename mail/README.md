@@ -33,6 +33,55 @@ Anyone whose address is on can send from a mail program too. In Mail, **Mail pro
 password**: it is shown once, sends mail as that person and does nothing else, and can be replaced or taken
 back there. The bridge keeps a salted hash of it. The account's own password is never used here.
 
+What is sent always says the person's own address. A message with no `From` gets it; one that says it is from
+somebody else is refused. This only sends: mail that comes in is read in Mail.
+
+### On any machine, over the mesh
+
+On the machine the mail program runs on, with PigeonStack there (no bridge, no Mail app settings, no port to
+open, on any network):
+
+```
+./pigeon sendmail example.com
+```
+
+From then on mail programs there send to `127.0.0.1` port `2587`, with the person's name and mail password.
+`mail/sender.mjs` takes the mail, on that machine only, seals it to the bridge and puts it in the bridge's box
+on the storage servers; the bridge checks the password, sends it, and the program gets the bridge's answer. The
+storage servers see neither the mail nor the login. It keeps nothing. `./pigeon sendmail off` turns it off.
+
+sendmail (BusyBox's, as on Alpine; `export SMTPHOST=127.0.0.1:2587` saves the `-S`):
+
+```
+printf 'Subject: Hello\n\nHello\n' | sendmail -S 127.0.0.1:2587 -f ann@example.com -auann -apMAIL_PASSWORD someone@example.net
+```
+
+neomutt (`neomuttrc`):
+
+```
+set from="ann@example.com"
+set smtp_url="smtp://ann@127.0.0.1:2587/"
+set smtp_pass="MAIL_PASSWORD"
+set ssl_starttls=no
+set ssl_force_tls=no
+```
+
+himalaya 3 (`config.toml`):
+
+```
+[accounts.ann]
+default = true
+email = "ann@example.com"
+smtp.server = "smtp://127.0.0.1:2587"
+smtp.starttls = false
+smtp.sasl.plain.username = "ann"
+smtp.sasl.plain.password.raw = "MAIL_PASSWORD"
+```
+
+### Straight to the bridge
+
+Where there is no PigeonStack, a mail program can also log in to the bridge itself:
+
 | | |
 | --- | --- |
 | Server | `mail.example.com` |
@@ -40,11 +89,9 @@ back there. The bridge keeps a salted hash of it. The account's own password is 
 | Name | the person's name (`ann`) |
 | Password | the mail password |
 
-What is sent always says the person's own address. A message with no `From` gets it; one that says it is from
-somebody else is refused. After 10 wrong logins from one address, none is looked at for 15 minutes. This only
-sends: mail that comes in is read in Mail.
+After 10 wrong logins from one address, none is looked at for 15 minutes.
 
-sendmail (BusyBox's, as on Alpine):
+sendmail:
 
 ```
 printf 'Subject: Hello\n\nHello\n' | sendmail \
@@ -120,6 +167,9 @@ A line that can't send on port 25 sets `MAIL_RELAY_HOST=host:port` to hand outgo
 | `MAIL_PORT` | `25` | where it takes mail |
 | `MAIL_SUBMIT_PORT` | `587` | where mail programs send, with a login; `0`: nowhere |
 | `MAIL_TLS_CERT`, `MAIL_TLS_KEY` | (one made here) | a certificate for `MAIL_HOST` and its key, as files |
+| `MAIL_SEND_DOMAIN` | (none) | not the bridge's: mail programs on this machine send as `name@` this, over the mesh |
+| `MAIL_SEND_PORT` | `2587` | where they send, on `127.0.0.1` only |
+| `MAIL_SEND_BRIDGE` | `mail.<domain>` | the PigeonIdP name of that domain's bridge |
 | `MAIL_MAX_MB` | `10` | the largest message it takes |
 | `MAIL_SEND_PER_DAY` | `200` | recipients a person may send to in a day |
 | `MAIL_DKIM_SELECTOR` | `pigeon1` | the DKIM key's name in DNS |

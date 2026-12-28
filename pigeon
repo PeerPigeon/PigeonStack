@@ -9,7 +9,7 @@
 #   ./pigeon check           OK or FAIL for each service, and for a record that must outlive its writer
 #                            (a peer writes it and leaves, a new peer reads it back); exit 0 only when all pass
 #   ./pigeon status          each service, the address on the network, the links
-#   ./pigeon logs [relay|pigeonfs|pigeonai|mail]   follow a service's log (relay and pigeonfs when none is named)
+#   ./pigeon logs [relay|pigeonfs|pigeonai|mail|sendmail]   follow a service's log (relay and pigeonfs when none is named)
 #   ./pigeon update          pull the repos (and this one), restart the services
 #   ./pigeon restart         restart the services
 #   ./pigeon down            stop them
@@ -18,6 +18,8 @@
 #                            (id.peer.ooo, a passkey or your phone), on this machine or any other
 #   ./pigeon claim <account key>   the same, with the key console.peerpigeon.io shows (no sign-in here)
 #   ./pigeon claim --remove        nobody's
+#   ./pigeon sendmail <domain>|off   sendmail and other mail programs on this machine send as name@<domain>,
+#                            through that domain's mail bridge, over the mesh (mail/README.md)
 #   ./pigeon name [--domain example.com]   a name and certificate for the relay (wss://), on your own domain
 #
 # Settings: .env (see .env.example). The first ./pigeon up writes it; change it later there, then
@@ -30,7 +32,7 @@ AI_LABEL=ooo.peer.pigeonstack.pigeonai
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
 die() { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # The first time: where everything goes (the repos and every service's data). On a Mac, external drives
 # come first, largest first, then the home folder; on Linux, real filesystems this user can write to.
@@ -349,18 +351,22 @@ mail_down() {
   pkill -9 -f "$STACK_DIR/mail/bridge.mjs" 2>/dev/null || true
   return 0
 }
+mail_install() { # the packages mail/ needs, when they changed
+  dir="$STACK_DIR/mail"
+  sum=$( (shasum -a 256 "$dir/package.json" 2>/dev/null || sha256sum "$dir/package.json") | cut -c1-64)
+  if [ "$(cat "$dir/node_modules/.pigeon-sum" 2>/dev/null)" != "$sum" ]; then
+    say "Mail: installing packages"
+    (cd "$dir" && PATH="$(dirname "$1"):$PATH" npm_config_allow_remote=all npm_config_allow_git=all \
+      npm install --no-audit --no-fund --loglevel=error) || die "Mail: npm install failed (its log above)."
+    echo "$sum" > "$dir/node_modules/.pigeon-sum"
+  fi
+}
 mail_up() {
   [ -n "${MAIL_APP:-}" ] || { mail_down; return 0; }
   [ -n "${MAIL_DOMAIN:-}" ] || die "MAIL_APP is in .env without MAIL_DOMAIN: add MAIL_DOMAIN=<your mail domain> (mail/README.md)."
   node=$(find_node); [ -x "$node" ] || exit 1
+  mail_install "$node"
   dir="$STACK_DIR/mail"
-  sum=$( (shasum -a 256 "$dir/package.json" 2>/dev/null || sha256sum "$dir/package.json") | cut -c1-64)
-  if [ "$(cat "$dir/node_modules/.pigeon-sum" 2>/dev/null)" != "$sum" ]; then
-    say "Mail bridge: installing packages"
-    (cd "$dir" && PATH="$(dirname "$node"):$PATH" npm_config_allow_remote=all npm_config_allow_git=all \
-      npm install --no-audit --no-fund --loglevel=error) || die "Mail bridge: npm install failed (its log above)."
-    echo "$sum" > "$dir/node_modules/.pigeon-sum"
-  fi
   mail_down
   data=$(mail_data); mkdir -p "$data" "$PIGEON_LOGS"
   log=$(mail_log)
@@ -380,6 +386,39 @@ mail_state() {
     out=$(grep -o 'Port 25 out: .*' "$(mail_log)" 2>/dev/null | tail -1 || true)
     echo "running${on:+, $on}${out:+; $out}"
   else echo "not running (./pigeon logs mail)"; fi
+}
+# Mail programs on this machine (mail/sender.mjs): with MAIL_SEND_DOMAIN in .env they send here, on this
+# machine only, and it goes to that domain's bridge over the mesh. No bridge or open port is needed here.
+sender_log() { echo "$PIGEON_LOGS/sendmail.log"; }
+sender_pidfile() { echo "$PIGEON_LOGS/sendmail.pid"; }
+sender_down() {
+  pid=$(cat "$(sender_pidfile)" 2>/dev/null || true)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then kill "$pid" 2>/dev/null || true; fi
+  rm -f "$(sender_pidfile)"
+  pkill -f "$STACK_DIR/mail/sender.mjs" 2>/dev/null || true
+  for _ in 1 2 3 4 5; do pgrep -f "$STACK_DIR/mail/sender.mjs" >/dev/null || return 0; sleep 1; done
+  pkill -9 -f "$STACK_DIR/mail/sender.mjs" 2>/dev/null || true
+  return 0
+}
+sender_up() {
+  [ -n "${MAIL_SEND_DOMAIN:-}" ] || { sender_down; return 0; }
+  node=$(find_node); [ -x "$node" ] || exit 1
+  mail_install "$node"
+  sender_down
+  mkdir -p "$PIGEON_LOGS"
+  (
+    cd "$STACK_DIR/mail"
+    MAIL_SEND_DOMAIN="$MAIL_SEND_DOMAIN" MAIL_SIGNAL="$(signal_at 127.0.0.1)" nohup bash -c 'while :; do "$0" "$1"; echo "[pigeonstack] the mail sender stopped ($?); starting it again in 10 s"; sleep 10; done' \
+      "$node" "$STACK_DIR/mail/sender.mjs" </dev/null >"$(sender_log)" 2>&1 &
+    echo $! > "$(sender_pidfile)"
+  )
+  say "Mail programs on this machine: started, 127.0.0.1 port ${MAIL_SEND_PORT:-2587}, as name@$MAIL_SEND_DOMAIN"
+}
+sender_ready() { grep -q 'Mail programs on this machine can send' "$(sender_log)" 2>/dev/null; }
+sender_state() {
+  if ! pgrep -f "$STACK_DIR/mail/sender.mjs" >/dev/null; then echo "not running (./pigeon logs sendmail)"
+  elif sender_ready; then echo "sending as name@$MAIL_SEND_DOMAIN, 127.0.0.1 port ${MAIL_SEND_PORT:-2587}"
+  else echo "started, not on the mesh yet"; fi
 }
 # The repos PigeonStack runs, cloned into GITPIGEON when missing. PigeonAI's repo is not public yet: the clone uses this
 # machine's GitHub sign-in, and without access PigeonStack runs the relay and PigeonFS without it.
@@ -504,6 +543,7 @@ stack_up() {
   else svc_stop pigeonfs; fi
   ai_up
   mail_up
+  sender_up
 }
 # Relays keep no accounts now (PigeonIdP's live on the storage servers). Accounts an older relay kept in
 # its identities.json go to the storage servers once, and the file becomes identities.moved.json.
@@ -513,7 +553,7 @@ move_relay_accounts() {
   ( cd "$GITPIGEON/PigeonFS" && "$1" node_modules/.bin/tsx src/node/move-accounts.ts "$RELAY_DATA" --signal ws://127.0.0.1:8788/ws ) \
     || say "The accounts were not all moved; ./pigeon move-accounts tries again"
 }
-stack_down() { svc_stop pigeonfs; svc_stop relay; ai_down; mail_down; }
+stack_down() { svc_stop pigeonfs; svc_stop relay; ai_down; mail_down; sender_down; }
 stack_status() {
   echo "PigeonStack on $(uname -s) $(uname -m)"
   ip=$(lan_ip)
@@ -538,6 +578,7 @@ stack_status() {
     [ "$PIGEONAI_ON" != off ] && echo "PigeonAI page:  https://$ip:5174/?network=pigeonchess-ai&room=global&model=network"
   fi
   echo "Mail bridge: $(mail_state)"
+  [ -n "${MAIL_SEND_DOMAIN:-}" ] && echo "Mail programs here: $(sender_state)"
   echo "Logs: $(logs_dir)"
 }
 # One peer writes a record and leaves; a second, new peer reads it back. Each is its own process, so each
@@ -695,6 +736,7 @@ case "$cmd" in
     case "${2:-}" in
       pigeonai) tail -n 200 -f "$(ai_log)" ;;
       mail) tail -n 200 -f "$(mail_log)" ;;
+      sendmail) tail -n 200 -f "$(sender_log)" ;;
       relay|pigeonfs) tail -n 200 -f "$l/$2.log" ;;
       *) tail -n 50 -f "$l"/relay.log "$l"/pigeonfs.log ;;
     esac ;;
@@ -707,6 +749,21 @@ case "$cmd" in
   restart) stack_up; mac_autostart_ensure; stack_status ;;
   move-accounts) [ -f "$RELAY_DATA/identities.json" ] || say "Nothing to move: no $RELAY_DATA/identities.json (moved already, or the relay never kept any)"; move_relay_accounts "$(find_node)" ;;
   down) stack_down; say "Stopped." ;;
+  sendmail)
+    # Only the sender starts, stops or changes: the other services run on as they are.
+    d=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')
+    case "$d" in
+      off) set_env MAIL_SEND_DOMAIN ""; sender_down; say "Mail programs on this machine: off."; exit 0 ;;
+      *@*|"") die "./pigeon sendmail <domain>|off   (the part after the @)" ;;
+    esac
+    printf '%s' "$d" | grep -Eq '^[a-z0-9-]+(\.[a-z0-9-]+)+$' || die "Not a domain: $d"
+    set_env MAIL_SEND_DOMAIN "$d"; MAIL_SEND_DOMAIN="$d"
+    sender_up
+    echo "Waiting for the mesh (the first time can take a couple of minutes)"
+    for _ in $(seq 1 180); do sender_ready && break; sleep 1; done
+    sender_ready || die "Not up yet: ./pigeon logs sendmail"
+    say "Ready. Your mail password: Mail in Loft, Mail programs. Then:"
+    echo "  printf 'Subject: Hello\n\nHello\n' | sendmail -S 127.0.0.1:${MAIL_SEND_PORT:-2587} -f NAME@$d -auNAME -apMAIL_PASSWORD someone@example.net" ;;
   name)
     # A name and a Let's Encrypt certificate for this relay on your domain (freertc's `name`, kept by your
     # FreeRTC Worker): then it also serves wss:// on RELAY_TLS_PORT, which https pages (the console) can
