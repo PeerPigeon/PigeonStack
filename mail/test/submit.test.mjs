@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import nodemailer from 'nodemailer';
 import { SMTPServer } from 'smtp-server';
-import { aliasOf, fromAddresses, headerBlock, withFrom } from '../lib/mailtext.mjs';
+import { aliasOf, fromAddresses, headerBlock, ownFrom, withFrom } from '../lib/mailtext.mjs';
 import { cleanPassword, createLimiter, createPasswords, passwordHash, submissionOptions } from '../lib/submit.mjs';
 
 const dir = mkdtempSync(path.join(tmpdir(), 'submit-'));
@@ -108,4 +108,13 @@ test('a message with no From gets the person\'s; one with a From is left as it i
   assert.deepEqual(from('just some text\nand more'), ['bob@example.com']);
   assert.match(withFrom(Buffer.from('just some text'), 'bob@example.com').toString(), /\r\n\r\njust some text$/);
   assert.match(withFrom(Buffer.from('\nbody'), 'bob@example.com').toString(), /\r\n\nbody$/);
+});
+
+test('a From made up from the machine\'s name becomes the person\'s address, its name kept; no other does', () => {
+  const at = (from, host) => ownFrom(`Subject: x\r\nFrom: ${from}\r\nTo: a@b.co\r\n\r\nFrom: ann@laptop stays\r\n`, 'ann@example.com', host).toString();
+  assert.match(at('Ann B <ann@laptop>'), /^From: Ann B <ann@example\.com>\r$/m);
+  assert.match(at('ann@laptop'), /From: ann@laptop stays/);
+  assert.match(at('ann@desk.home.arpa', 'desk.home.arpa'), /^From: ann@example\.com\r$/m);
+  assert.match(at('bob@example.com'), /^From: bob@example\.com\r$/m);
+  assert.match(at('ann@example.net', 'laptop'), /^From: ann@example\.net\r$/m);
 });

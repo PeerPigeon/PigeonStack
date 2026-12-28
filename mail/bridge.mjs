@@ -31,7 +31,7 @@ import { loadAccount, startMesh, claimName } from './lib/mesh.mjs';
 import { adminOf, openBridgeRoom, watchGrants } from './lib/grants.mjs';
 import { createPasswords, submissionOptions } from './lib/submit.mjs';
 import { receiveSends } from './lib/over.mjs';
-import { aliasOf, headerBlock, fromAddresses, withoutBcc, withFrom, withHeaders, envelopeOf, authVerdict } from './lib/mailtext.mjs';
+import { aliasOf, headerBlock, fromAddresses, withoutBcc, withFrom, withHeaders, envelopeOf, ownFrom, authVerdict } from './lib/mailtext.mjs';
 
 const env = process.env;
 const config = {
@@ -284,7 +284,8 @@ async function sendOut(alias, id, raw, first) {
 
 const login = (alias, password) => passwords.check(alias, password) && isOn(alias);
 async function sendAs(alias, id, raw, rcpt) {
-  const r = await deliver(alias, id, withFrom(raw, `${alias}@${config.domain}`), rcpt);
+  const ours = `${alias}@${config.domain}`;
+  const r = await deliver(alias, id, withFrom(ownFrom(raw, ours), ours), rcpt);
   return r.error ? r : { delivered: r.delivered, failed: r.failed, later: r.retry.length };
 }
 const submit = config.submitPort && tls ? new SMTPServer(submissionOptions({

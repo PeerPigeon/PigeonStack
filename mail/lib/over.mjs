@@ -142,7 +142,9 @@ export async function openSender({ mesh, bridgeAlias, log = () => {}, loginMs = 
       const id = newId();
       const back = answers(id);
       try {
-        for (const part of splitMail('mail', id, raw, { rcpt })) await put(part, login);
+        // Several at a time (each waits for the servers to have it): a big message is hundreds of parts.
+        const parts = splitMail('mail', id, raw, { rcpt });
+        await Promise.all(Array.from({ length: 8 }, async () => { while (parts.length) await put(parts.shift(), login); }));
         if (!await back.next((x) => x.t === 'taken' || x.t === 'done', takenMs)) throw new Error('the mail bridge did not answer');
         const done = await back.next((x) => x.t === 'done', doneMs);
         // Taken and still at it: it is the bridge's now (it tells Mail how it goes). Saying "try again" here

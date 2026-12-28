@@ -13,7 +13,8 @@
 #   ./pigeon update          pull the repos (and this one), restart the services
 #   ./pigeon restart         restart the services
 #   ./pigeon down            stop them
-#   ./pigeon autostart on|off   start it all when you log in (macOS) or when the machine starts (Linux, systemd)
+#   ./pigeon autostart on|off   start it all when you log in (macOS) or when the machine starts (Linux:
+#                            systemd, or OpenRC as on Alpine and PigeonOS)
 #   ./pigeon pair            the relay and PigeonFS become yours in console.peerpigeon.io: sign in on a web page
 #                            (id.peer.ooo, a passkey or your phone), on this machine or any other
 #   ./pigeon claim <account key>   the same, with the key console.peerpigeon.io shows (no sign-in here)
@@ -32,7 +33,7 @@ AI_LABEL=ooo.peer.pigeonstack.pigeonai
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
 die() { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # The first time: where everything goes (the repos and every service's data). On a Mac, external drives
 # come first, largest first, then the home folder; on Linux, real filesystems this user can write to.
@@ -414,15 +415,58 @@ sender_up() {
   )
   say "Mail programs on this machine: started, 127.0.0.1 port ${MAIL_SEND_PORT:-2587}, as name@$MAIL_SEND_DOMAIN"
 }
-# BusyBox's sendmail (Alpine, PigeonOS) sends to $SMTPHOST: set for this user's new shells, so plain sendmail
-# works. The lines are marked, and only marked ones are taken out.
-busybox_sendmail() { case "$(readlink -f "$(command -v sendmail 2>/dev/null)" 2>/dev/null)" in */busybox) return 0 ;; *) return 1 ;; esac; }
-smtphost_lines() { # smtphost_lines "export ..." | ""
-  mark="# PigeonStack: ./pigeon sendmail"
+# Run as root: this user if it is, else through doas or sudo (which ask).
+as_root() {
+  if [ "$(id -u)" = 0 ]; then "$@"
+  elif command -v doas >/dev/null; then doas "$@"
+  elif command -v sudo >/dev/null; then sudo "$@"
+  else return 1; fi
+}
+# The sendmail command (Linux with BusyBox's, as on Alpine): a script in its place that hands the mail to the
+# sender above, so it works the same in every window, script and program, whatever their environment. Asks for
+# root once. Where that isn't given, SMTPHOST is set for this user's new shells instead.
+SENDMAIL_MARK="# PigeonStack: ./pigeon sendmail"
+sendmail_path() { command -v sendmail 2>/dev/null || true; }
+sendmail_kind() { # pigeonos | ours | busybox | other
+  p=$(sendmail_path)
+  if [ -z "$p" ]; then echo other
+  elif [ -L "$p" ]; then case "$(readlink -f "$p")" in */busybox) echo busybox ;; *) echo other ;; esac
+  elif grep -qF "$SENDMAIL_MARK" "$p" 2>/dev/null; then echo ours
+  elif grep -q /usr/lib/pigeonos/ "$p" 2>/dev/null; then echo pigeonos
+  else echo other; fi
+}
+sendmail_script() {
+  printf '%s\n' '#!/bin/sh' "$SENDMAIL_MARK" \
+    "# To the mail sender PigeonStack runs on this machine, unless told another server (-S, -H or SMTPHOST)." \
+    "[ -n \"\${SMTPHOST:-}\" ] || export SMTPHOST=127.0.0.1:${MAIL_SEND_PORT:-2587}" \
+    "exec $1 sendmail \"\$@\""
+}
+sendmail_on() {
+  case "$(sendmail_kind)" in
+    pigeonos) smtphost_lines "" ;; # PigeonOS's own does all of this, with PigeonStack or without
+    busybox)
+      p=$(sendmail_path); tmp=$(mktemp); sendmail_script "$(readlink -f "$p")" > "$tmp"; chmod 755 "$tmp"
+      say "Setting up the sendmail command ($p; asks for root)"
+      # rm first: written through the link, the copy would land on BusyBox itself.
+      if as_root sh -c 'rm -f "$2" && cp "$1" "$2" && chmod 755 "$2"' sh "$tmp" "$p"; then smtphost_lines ""
+      else warn "Not done: sendmail works in new terminals only (SMTPHOST in ~/.profile and ~/.bashrc)"; smtphost_lines "export SMTPHOST=127.0.0.1:${MAIL_SEND_PORT:-2587}"; fi
+      rm -f "$tmp" ;;
+    ours) smtphost_lines "" ;;
+    other) return 1 ;;
+  esac
+}
+sendmail_off() {
+  smtphost_lines ""
+  [ "$(sendmail_kind)" = ours ] || return 0
+  p=$(sendmail_path); to=$(sed -n 's/^exec \(.*\) sendmail .*/\1/p' "$p")
+  [ -x "$to" ] || return 0
+  as_root ln -sf "$to" "$p" || warn "$p is still PigeonStack's (as root: ln -sf $to $p)"
+}
+smtphost_lines() { # smtphost_lines "export ..." | "" (marked lines only)
   for f in "$HOME/.profile" "$HOME/.bashrc"; do
-    [ -n "$1" ] || [ -f "$f" ] || continue
-    rest=$(grep -vF "$mark" "$f" 2>/dev/null || true)
-    { [ -z "$rest" ] || printf '%s\n' "$rest"; [ -z "$1" ] || printf '%s %s\n' "$1" "$mark"; } > "$f"
+    grep -qF "$SENDMAIL_MARK" "$f" 2>/dev/null || [ -n "$1" ] || continue
+    rest=$(grep -vF "$SENDMAIL_MARK" "$f" 2>/dev/null || true)
+    { [ -z "$rest" ] || printf '%s\n' "$rest"; [ -z "$1" ] || printf '%s %s\n' "$1" "$SENDMAIL_MARK"; } > "$f"
   done
 }
 sender_ready() { grep -q 'Mail programs on this machine can send' "$(sender_log)" 2>/dev/null; }
@@ -678,8 +722,45 @@ mac_autostart_ensure() {
 # ---- Starting at boot on Linux (a VPS, say): a systemd service that runs ./pigeon up and, on stop, down.
 # As root, the system's own (/etc/systemd/system); as anyone else, the user's (~/.config/systemd/user),
 # with lingering on so it starts at boot, not at login.
+# OpenRC (Alpine, PigeonOS): a service that runs ./pigeon up as this user once the drives are mounted and the
+# network is up, without holding up the start. Asks for root (doas or sudo).
+openrc_service() {
+  printf '%s\n' '#!/sbin/openrc-run' \
+    "# PigeonStack ($STACK_DIR): made by ./pigeon autostart on" \
+    'description="PigeonStack: a FreeRTC relay and a PigeonFS storage server"' \
+    'depend() { need localmount; want net; after net networkmanager chronyd; }' \
+    'start() {' \
+    '  ebegin "Starting PigeonStack"' \
+    "  start-stop-daemon --start --background --user '$(id -un)' --chdir '$STACK_DIR' --env HOME='$HOME' --env PATH=/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin --stdout '$PIGEON_LOGS/start.log' --stderr '$PIGEON_LOGS/start.log' --exec /bin/bash -- '$STACK_DIR/pigeon' up" \
+    '  eend $?' \
+    '}' \
+    'stop() {' \
+    '  ebegin "Stopping PigeonStack"' \
+    "  su '$(id -un)' -s /bin/bash -c \"cd '$STACK_DIR' && ./pigeon down\" >/dev/null 2>&1" \
+    '  eend $?' \
+    '}'
+}
+openrc_autostart() {
+  [ -f "$STACK_DIR/.env" ] || die "Run ./pigeon up once first (it asks where everything goes), then ./pigeon autostart on."
+  unit=/etc/init.d/pigeonstack
+  case "$1" in
+    on)
+      load_env; mkdir -p "$PIGEON_LOGS"
+      tmp=$(mktemp); openrc_service > "$tmp"
+      say "Making the service $unit (asks for root)"
+      as_root sh -c 'cp "$1" "$2" && chmod 755 "$2" && rc-update add pigeonstack default >/dev/null' sh "$tmp" "$unit" || { rm -f "$tmp"; die "Not done: it needs root."; }
+      rm -f "$tmp" "$STACK_DIR/.autostart-off"
+      say "PigeonStack starts when this machine does. Its log: $PIGEON_LOGS/start.log" ;;
+    off)
+      as_root sh -c 'rc-update del pigeonstack default >/dev/null 2>&1; rm -f "$1"' sh "$unit" || die "Not done: it needs root."
+      touch "$STACK_DIR/.autostart-off"
+      say "Autostart off (what runs now keeps running: ./pigeon down stops it)." ;;
+    *) die "./pigeon autostart on|off" ;;
+  esac
+}
 linux_autostart() {
-  command -v systemctl >/dev/null || die "No systemd here: start it at boot another way (cron: @reboot cd $STACK_DIR && ./pigeon up)."
+  if ! command -v systemctl >/dev/null && command -v openrc-run >/dev/null; then openrc_autostart "${1:-}"; return; fi
+  command -v systemctl >/dev/null || die "No systemd or OpenRC here: start it at boot another way (cron: @reboot cd $STACK_DIR && ./pigeon up)."
   [ -f "$STACK_DIR/.env" ] || die "Run ./pigeon up once first (it asks where everything goes), then ./pigeon autostart on."
   if [ "$(id -u)" = 0 ]; then unit_dir=/etc/systemd/system; sc="systemctl"; target=multi-user.target
   else unit_dir="$HOME/.config/systemd/user"; sc="systemctl --user"; target=default.target; fi
@@ -764,7 +845,7 @@ case "$cmd" in
     # Only the sender starts, stops or changes: the other services run on as they are.
     d=$(printf '%s' "${2:-}" | tr '[:upper:]' '[:lower:]')
     case "$d" in
-      off) set_env MAIL_SEND_DOMAIN ""; sender_down; smtphost_lines ""; say "Mail programs on this machine: off."; exit 0 ;;
+      off) set_env MAIL_SEND_DOMAIN ""; sender_down; sendmail_off; say "Mail programs on this machine: off."; exit 0 ;;
       *@*|"") die "./pigeon sendmail <domain>|off   (the part after the @)" ;;
     esac
     printf '%s' "$d" | grep -Eq '^[a-z0-9-]+(\.[a-z0-9-]+)+$' || die "Not a domain: $d"
@@ -774,9 +855,8 @@ case "$cmd" in
     for _ in $(seq 1 180); do sender_ready && break; sleep 1; done
     sender_ready || die "Not up yet: ./pigeon logs sendmail"
     say "Ready."
-    if busybox_sendmail; then
-      smtphost_lines "export SMTPHOST=127.0.0.1:${MAIL_SEND_PORT:-2587}"
-      echo "In a new terminal, as the account logged in on PigeonOS (no name, no password):"
+    if sendmail_on; then
+      echo "As the account logged in on PigeonOS (no name, no password):"
       echo "  printf 'Subject: Hello\n\nHello\n' | sendmail someone@example.net"
     fi
     echo "Other programs, and accounts not logged in here: mail/README.md" ;;

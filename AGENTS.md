@@ -110,7 +110,7 @@ These change something outside the machine or need the user's own account. Never
 - **`./pigeon claim <account key>`**: the user copies the key from console.peerpigeon.io (Relays → Add a
   relay). Never print, log or store the key anywhere else.
 - **`./pigeon name`**: needs the user's Cloudflare account and opens a browser.
-- **`./pigeon autostart on`**: installs a login item (macOS) or a systemd service (Linux).
+- **`./pigeon autostart on`**: installs a login item (macOS) or a service (Linux: systemd, or OpenRC, which asks for root).
 - **PigeonAI and mail** (`PIGEONAI_ON`, `MAIL_APP`): not public repos yet. Leave both off; `OFF` for them
   in `./pigeon check` is correct.
 
@@ -124,7 +124,7 @@ These change something outside the machine or need the user's own account. Never
 | `Could not clone` | no route to github.com; fix the network and run `./pigeon up` again |
 | `npm ci failed` | read the lines above it, then `./pigeon up` again (it resumes) |
 | `Could not install Node` | install Node 22.5 or later yourself, then `./pigeon up` |
-| `No systemd here` (autostart) | use cron: `@reboot cd <PigeonStack folder> && ./pigeon up` |
+| `No systemd or OpenRC here` (autostart) | use cron: `@reboot cd <PigeonStack folder> && ./pigeon up` |
 
 Starting over: `./pigeon down`, delete `.env`, and delete the `PigeonStack-repos`, `PigeonStack-data` and
 `PigeonStack-logs` folders. Deleting `PigeonStack-data` deletes the relay's identity and everything stored.

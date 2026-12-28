@@ -50,7 +50,8 @@ a script or an AI running as that user can send:
 printf 'Subject: Hello\n\nHello\n' | sendmail someone@example.net
 ```
 
-(In a new terminal: the command sets `SMTPHOST` for new shells, which is where BusyBox's sendmail sends.)
+`./pigeon sendmail` puts a small script in place of BusyBox's `sendmail`, which asks for root once; without it, only
+new terminals know where to send. PigeonOS versions with a `sendmail` of their own need none of this.
 
 `mail/sender.mjs` takes the mail on `127.0.0.1` port `2587`, on that machine only. A program run by the user it
 runs as needs no login: PigeonOS leaves the logged-in account in a file only that user can read, and the kernel

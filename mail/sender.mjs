@@ -4,10 +4,11 @@
  * user this runs as sends as the account logged in on PigeonOS, with no name or password (lib/here.mjs); any
  * other logs in with a PigeonIdP name and password. Keeps nothing: no mail, no password. README: "On any machine, over the mesh".
  */
+import os from 'node:os';
 import { SMTPServer } from 'smtp-server';
 import { loggedIn, socketUser } from './lib/here.mjs';
 import { startMesh } from './lib/mesh.mjs';
-import { aliasOf } from './lib/mailtext.mjs';
+import { aliasOf, ownFrom } from './lib/mailtext.mjs';
 import { openSender } from './lib/over.mjs';
 import { submissionOptions } from './lib/submit.mjs';
 
@@ -31,8 +32,8 @@ const server = new SMTPServer(submissionOptions({
     return me && aliasOf(`${me.alias}@${domain}`, domain) ? { alias: me.alias, checked: { me } } : null;
   },
   check: (alias, password) => sender.login(alias, password),
-  send: async (_alias, raw, rcpt, login) => {
-    const r = await sender.send(login, raw, rcpt);
+  send: async (alias, raw, rcpt, login) => {
+    const r = await sender.send(login, ownFrom(raw, `${alias}@${domain}`, os.hostname()), rcpt);
     log(`out: ${raw.length} bytes: ${r.error ?? `${r.delivered.length} delivered, ${r.failed.length} failed, ${r.later} later`}`);
     return r;
   },

@@ -75,3 +75,18 @@ export function authVerdict(auth) {
   if (spf === 'fail' && dkim !== 'pass') return { reject: true, why: "the sender's domain doesn't send from this address (SPF)", summary };
   return { reject: false, summary };
 }
+
+/**
+ * A From a mail program made up from this machine's name (ann@laptop) with the person's own address in its
+ * place, its name kept. Any other From is left as it is, for the caller to judge.
+ */
+export function ownFrom(raw, address, hostname = '') {
+  const from = fromAddresses(headerBlock(raw));
+  const host = String(from[0] ?? '').split('@')[1] ?? '';
+  if (from.length !== 1 || !(host === String(hostname).toLowerCase() || !host.includes('.') || host === 'localhost.localdomain')) return Buffer.from(raw);
+  const text = Buffer.from(raw).toString('latin1');
+  const end = text.search(/\r?\n\r?\n/);
+  const head = end < 0 ? text : text.slice(0, end);
+  const was = from[0].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return Buffer.from(head.replace(/^From:.*(?:\r?\n[ \t].*)*/im, (f) => f.replace(new RegExp(was, 'i'), address)) + (end < 0 ? '' : text.slice(end)), 'latin1');
+}
