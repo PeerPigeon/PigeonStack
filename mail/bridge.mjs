@@ -11,6 +11,9 @@
  * account, From their own address), signs it for the domain (DKIM) and delivers it. A delivery the other
  * side asks to have later is tried again for a day, in memory only, then given up and said so.
  *
+ * Mail programs too (sendmail and the like): a login on the submission port (587) with a mail password made
+ * in Mail (lib/submit.mjs), sent as that person's own address and no other.
+ *
  * It is a PigeonIdP account like anyone's (MAIL_ALIAS, made the first time), so Loft needs nothing new:
  * Mail's messages to and from it are ordinary Loft app messages.
  */
@@ -26,7 +29,8 @@ import { createAssembler, newId, splitMail } from './lib/parts.mjs';
 import { domainOf, deliverDomain, signDkim, RETRY_MS } from './lib/outbound.mjs';
 import { loadAccount, startMesh, claimName } from './lib/mesh.mjs';
 import { adminOf, openBridgeRoom, watchGrants } from './lib/grants.mjs';
-import { aliasOf, headerBlock, fromAddresses, withoutBcc, withHeaders, envelopeOf, authVerdict } from './lib/mailtext.mjs';
+import { createPasswords, submissionOptions } from './lib/submit.mjs';
+import { aliasOf, headerBlock, fromAddresses, withoutBcc, withFrom, withHeaders, envelopeOf, authVerdict } from './lib/mailtext.mjs';
 
 const env = process.env;
 const config = {
@@ -38,6 +42,11 @@ const config = {
   // The relay to signal through; empty: the public relays (a PigeonStack running no relay of its own).
   signal: env.MAIL_SIGNAL ?? 'ws://127.0.0.1:8788/ws',
   port: Number(env.MAIL_PORT ?? 25),
+  // Where mail programs send from, with a login (587, the usual one); 0: nowhere.
+  submitPort: Number(env.MAIL_SUBMIT_PORT ?? 587),
+  // A certificate for MAIL_HOST that mail programs accept, instead of the one made here.
+  tlsCert: env.MAIL_TLS_CERT ?? '',
+  tlsKey: env.MAIL_TLS_KEY ?? '',
   postmaster: (env.MAIL_POSTMASTER ?? '').toLowerCase(),
   maxBytes: Number(env.MAIL_MAX_MB ?? 10) * 1024 * 1024,
   selector: env.MAIL_DKIM_SELECTOR ?? 'pigeon1',
@@ -67,6 +76,11 @@ const saveEnabled = () => writeJson('enabled.json', Object.fromEntries(enabled))
 /** The records in the bridge's inbox already handled (their keys only), so a restart doesn't send twice. */
 const handled = new Set(readJson('handled.json', []));
 const saveHandled = () => writeJson('handled.json', [...handled].slice(-5000));
+/** Mail passwords (salted hashes only), one for each name that made one. */
+const passwords = createPasswords({
+  load: () => readJson('passwords.json', {}),
+  save: (v) => { writeJson('passwords.json', v); chmodSync(file('passwords.json'), 0o600); },
+});
 
 function dkimKey() {
   if (!existsSync(file('dkim.pem'))) {
@@ -79,9 +93,13 @@ function dkimKey() {
   return { pem, pub };
 }
 function tlsFiles() {
+  if (config.tlsCert && config.tlsKey) {
+    try { return { key: readFileSync(config.tlsKey), cert: readFileSync(config.tlsCert) }; }
+    catch (e) { log(`MAIL_TLS_CERT / MAIL_TLS_KEY can't be read (${e.code}): using the certificate made here`); }
+  }
   if (!existsSync(file('tls.key'))) {
     try {
-      execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650', '-subj', `/CN=${config.host}`, '-keyout', file('tls.key'), '-out', file('tls.crt')], { stdio: 'ignore' });
+      execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '3650', '-subj', `/CN=${config.host}`, '-addext', `subjectAltName=DNS:${config.host}`, '-addext', 'basicConstraints=critical,CA:FALSE', '-keyout', file('tls.key'), '-out', file('tls.crt')], { stdio: 'ignore' });
       chmodSync(file('tls.key'), 0o600);
     } catch { return null; }
   }
@@ -221,14 +239,15 @@ function countSend(alias, n) {
   return true;
 }
 
-async function sendOut(alias, id, raw, first) {
+/** Delivers what a person sends: { error }, or how it went for each recipient. */
+async function deliver(alias, id, raw, given) {
   const ours = `${alias}@${config.domain}`;
   const headers = headerBlock(raw);
   const from = fromAddresses(headers);
-  if (from.length !== 1 || from[0] !== ours) return tell(alias, { id, ok: false, error: `From must be ${ours}` });
-  const rcpts = envelopeOf(first?.rcpt, headers);
-  if (!rcpts.length) return tell(alias, { id, ok: false, error: 'no recipients' });
-  if (!countSend(alias, rcpts.length)) return tell(alias, { id, ok: false, error: `at most ${config.perDay} recipients a day` });
+  if (from.length !== 1 || from[0] !== ours) return { error: `From must be ${ours}` };
+  const rcpts = envelopeOf(given, headers);
+  if (!rcpts.length) return { error: 'no recipients' };
+  if (!countSend(alias, rcpts.length)) return { error: `at most ${config.perDay} recipients a day` };
   const message = withHeaders(withoutBcc(raw), { domain: config.domain });
   const local = rcpts.filter((r) => domainOf(r) === config.domain);
   const remote = rcpts.filter((r) => domainOf(r) !== config.domain);
@@ -251,8 +270,26 @@ async function sendOut(alias, id, raw, first) {
     }
   }
   log(`out: ${alias} ${id}: ${results.delivered.length} delivered, ${results.failed.length} failed, ${results.retry.length} later`);
-  return tell(alias, { id, ok: results.failed.length === 0, delivered: results.delivered, failed: results.failed, later: results.retry.map((x) => x.to) });
+  return results;
 }
+async function sendOut(alias, id, raw, first) {
+  const r = await deliver(alias, id, raw, first?.rcpt);
+  if (r.error) return tell(alias, { id, ok: false, error: r.error });
+  return tell(alias, { id, ok: r.failed.length === 0, delivered: r.delivered, failed: r.failed, later: r.retry.map((x) => x.to) });
+}
+
+// ------------------------------------------------------------------ out: mail programs, with a login
+
+const submit = config.submitPort && tls ? new SMTPServer(submissionOptions({
+  domain: config.domain, host: config.host, tls, maxBytes: config.maxBytes, passwords, isOn, aliasOf, log,
+  async send(alias, raw, rcpt) {
+    const id = newId();
+    const r = await deliver(alias, id, withFrom(raw, `${alias}@${config.domain}`), rcpt);
+    return r.error ? r : { delivered: r.delivered, failed: r.failed, later: r.retry.length };
+  },
+})) : null;
+submit?.on('error', (e) => log(`Mail programs: ${e.code === 'EACCES' || e.code === 'EADDRINUSE' ? `port ${config.submitPort} can't be used (${e.code}): set MAIL_SUBMIT_PORT in .env` : e.message}`));
+submit?.listen(config.submitPort, '0.0.0.0', () => log(`Mail programs can send on port ${config.submitPort} (STARTTLS, name and mail password)`));
 
 setInterval(async () => {
   const now = Date.now();
@@ -284,7 +321,13 @@ async function handle(key, value, box) {
     log(`asked: ${alias}${asked ? '' : ' (the admin has not opened the Console\'s Mail page yet)'}`);
     return tell(alias, { t: 'hello', ok: false, waiting: true, error: `${config.domain}'s admin turns addresses on: asked for yours` });
   }
-  if (p.t === 'bye') { enabled.delete(alias); saveEnabled(); await asks?.answered(alias); log(`off: ${alias}`); return tell(alias, { t: 'bye', ok: true }); }
+  if (p.t === 'password') {
+    if (p.off !== true && !isOn(alias)) return tell(alias, { t: 'password', ok: false, error: 'your address isn\'t on' });
+    if (!passwords.set(alias, p)) return tell(alias, { t: 'password', ok: false, error: 'not a mail password' });
+    log(`mail password ${p.off === true ? 'taken back' : 'made'}: ${alias}`);
+    return tell(alias, { t: 'password', ok: true, off: p.off === true, host: config.host, port: submit ? config.submitPort : 0 });
+  }
+  if (p.t === 'bye') { passwords.drop(alias); enabled.delete(alias); saveEnabled(); await asks?.answered(alias); log(`off: ${alias}`); return tell(alias, { t: 'bye', ok: true }); }
   if (p.t === 'out') {
     if (!isOn(alias)) return tell(alias, { id: p.id, ok: false, error: 'your address isn\'t on' });
     const whole = assembler.add(alias, p);
@@ -317,6 +360,6 @@ if (config.checkOut) {
   s.once('error', (e) => log(`Port 25 out: ${e.code ?? e.message}`));
 }
 
-const stop = async () => { log('Stopping'); server.close(); await box.close().catch(() => {}); await mesh.stop(); process.exit(0); };
+const stop = async () => { log('Stopping'); server.close(); submit?.close(); await box.close().catch(() => {}); await mesh.stop(); process.exit(0); };
 process.on('SIGINT', stop);
 process.on('SIGTERM', stop);

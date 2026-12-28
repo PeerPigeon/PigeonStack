@@ -5,6 +5,8 @@
  *   { mail: 1, t: 'in',  id, n, of, raw, rcpt?, auth? }   mail for the person (from the bridge, or Loft to Loft)
  *   { mail: 1, t: 'out', id, n, of, raw, rcpt? }          mail the person sends out (to the bridge)
  *   { mail: 1, t: 'hello' } / { mail: 1, t: 'bye' }       the person's address on / off (to the bridge)
+ *   { mail: 1, t: 'password', salt, hash } / { off: true } a mail password for mail programs (to the bridge),
+ *                                                         and { ok, host, port } back (lib/submit.mjs)
  *   { mail: 1, t: 'status', id, ok, error?, to? }         what became of an 'out' (from the bridge)
  *
  * rcpt (the first part only): who it is for, as the envelope says. auth (from the bridge, first part only):

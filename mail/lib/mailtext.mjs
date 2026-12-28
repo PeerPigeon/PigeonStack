@@ -51,6 +51,15 @@ export function withHeaders(raw, { domain, now = new Date() }) {
   return add.length ? Buffer.concat([Buffer.from(add.join('\r\n') + '\r\n'), Buffer.from(raw)]) : Buffer.from(raw);
 }
 
+/** From added if the message has none (sendmail's callers often leave it out). */
+export function withFrom(raw, address) {
+  if (fields(headerBlock(raw), 'From').length) return Buffer.from(raw);
+  // Text with no headers at all (its first line isn't one): they go before it, with an empty line between.
+  const first = Buffer.from(raw).toString('latin1').split(/\r?\n/, 1)[0];
+  const gap = first === '' || /^[!-9;-~]+:/.test(first) ? '' : '\r\n';
+  return Buffer.concat([Buffer.from(`From: ${address}\r\n${gap}`), Buffer.from(raw)]);
+}
+
 /**
  * What the sender's checks say, and whether to refuse the message: a DMARC failure where the sender's
  * domain asks for that (p=reject), or an SPF failure with no DKIM signature of the sender's to vouch for it.

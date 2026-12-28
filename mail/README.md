@@ -27,6 +27,57 @@ it back. Turning it on in Mail asks: the ask shows in the Console, and Mail says
 stops mail from outside reaching them, and their sending outside Loft, at once. Mail between Loft accounts
 doesn't use the bridge. Who has an address is sealed to the bridge and the admin: the rooms show no names.
 
+## Mail programs: sendmail, neomutt, himalaya and others
+
+Anyone whose address is on can send from a mail program too. In Mail, **Mail programs** makes a **mail
+password**: it is shown once, sends mail as that person and does nothing else, and can be replaced or taken
+back there. The bridge keeps a salted hash of it. The account's own password is never used here.
+
+| | |
+| --- | --- |
+| Server | `mail.example.com` |
+| Port | `587`, with STARTTLS (no login is taken without it) |
+| Name | the person's name (`ann`) |
+| Password | the mail password |
+
+What is sent always says the person's own address. A message with no `From` gets it; one that says it is from
+somebody else is refused. After 10 wrong logins from one address, none is looked at for 15 minutes. This only
+sends: mail that comes in is read in Mail.
+
+sendmail (BusyBox's, as on Alpine):
+
+```
+printf 'Subject: Hello\n\nHello\n' | sendmail \
+  -H 'openssl s_client -quiet -starttls smtp -connect mail.example.com:587' \
+  -f ann@example.com -amPLAIN -auann -apMAIL_PASSWORD someone@example.net
+```
+
+neomutt (`neomuttrc`):
+
+```
+set from="ann@example.com"
+set smtp_url="smtp://ann@mail.example.com:587/"
+set smtp_pass="MAIL_PASSWORD"
+set ssl_force_tls=yes
+```
+
+himalaya 3 (`config.toml`):
+
+```
+[accounts.ann]
+default = true
+email = "ann@example.com"
+smtp.server = "smtp://mail.example.com:587"
+smtp.starttls = true
+smtp.sasl.plain.username = "ann"
+smtp.sasl.plain.password.raw = "MAIL_PASSWORD"
+```
+
+The certificate the bridge makes for itself is not one these programs know. OpenSSL's `s_client` takes it as it
+is; neomutt asks; himalaya needs a copy of `tls.crt` (from `MAIL_DATA`), named with `smtp.tls.cert`. A
+certificate from a certificate authority, set with `MAIL_TLS_CERT` and `MAIL_TLS_KEY`, avoids that. From outside
+this network the router must forward TCP 587 to this machine; inside it, this machine's own address works.
+
 ## Running it
 
 PigeonStack starts it on this machine once `.env` has the Mail app's ID and your domain (the first
@@ -67,6 +118,8 @@ A line that can't send on port 25 sets `MAIL_RELAY_HOST=host:port` to hand outgo
 | `MAIL_OWNER_FILE` | (PigeonStack: PigeonFS's `owner.json`) | where the admin's key is read from |
 | `MAIL_ADMIN` | (none) | the admin's key, instead of the owner file |
 | `MAIL_PORT` | `25` | where it takes mail |
+| `MAIL_SUBMIT_PORT` | `587` | where mail programs send, with a login; `0`: nowhere |
+| `MAIL_TLS_CERT`, `MAIL_TLS_KEY` | (one made here) | a certificate for `MAIL_HOST` and its key, as files |
 | `MAIL_MAX_MB` | `10` | the largest message it takes |
 | `MAIL_SEND_PER_DAY` | `200` | recipients a person may send to in a day |
 | `MAIL_DKIM_SELECTOR` | `pigeon1` | the DKIM key's name in DNS |
