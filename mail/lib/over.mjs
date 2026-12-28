@@ -3,32 +3,42 @@
  * machine only, and hands it to the bridge here as sealed records in the bridge's own box on the storage
  * servers: no address of the bridge's to know, no port to forward, whatever network that machine is on.
  *
- *   sender -> bridge   { t: 'login', id, alias, password }
- *                      { t: 'mail', id, alias, password, n, of, raw, rcpt }   raw base64, in parts
+ *   sender -> bridge   { t: 'login', id, reply }
+ *                      { t: 'mail', id, reply, n, of, raw, rcpt }   raw base64, in parts
+ *                      and { alias, password } in each, when the login was a mail password
  *   bridge -> sender   { t: 'login', id, ok }
  *                      { t: 'taken', id }, then { t: 'done', id, error? | delivered, failed, later }
  *
  * Every record is sealed to the other side's keys and signed (lib/loft.mjs, under an app name of its own).
- * The sender has no account: it makes its keys when it starts and is named by its public key. What says who
- * is sending is the person's mail password, in every record, so a part is only kept once it checks out. The
- * sender takes answers only from the key that holds the bridge's PigeonIdP name.
+ * Who is sending is said in one of two ways:
+ *   - the person's account password (on PigeonOS, the one they log in with). It never leaves their machine:
+ *     the sender opens their PigeonIdP record with it there, and signs each record as their account.
+ *   - a mail password (submit.mjs), which goes sealed to the bridge in every record; those are signed with
+ *     keys the sender makes when it starts, and named by their public key.
+ * Either way a part is only kept once that checks out. Answers go to the sender's own box (reply), and it
+ * takes them only from the key that holds the bridge's PigeonIdP name.
  */
 import * as unsea from 'unsea';
+import { openAccountRecord, verifyAccountRecord } from 'pigeonidp/records';
 import { boxRoom, openMessage, sealMessage } from './loft.mjs';
 import { createAssembler, newId, splitMail, validId } from './parts.mjs';
+import { cleanPassword } from './submit.mjs';
 
 export const SEND_APP = 'pigeonmail-send';
 /** A request older (or newer) than this isn't looked at, and its id is remembered as long: none runs twice. */
 export const FRESH_MS = 10 * 60_000;
 
-/** A public key's own words for itself, as { pub }: openMessage then checks the signature is that key's. */
-const selfNamed = async (name) => ({ pub: name });
+/** Public keys, as the sender's own keys are named. No account's name looks like one that isn't checked as one. */
+const isKey = (name) => /^[\w-]{40,}\.[\w-]{40,}$/.test(name);
+/** What Mail makes (submit.mjs cleans it the same way). Anything else is never sent to the bridge. */
+const mailPassword = (p) => { const c = cleanPassword(p); return /^[a-z1-9]{20}$/.test(c) ? c : null; };
 
 /**
- * The bridge's side. login(alias, password) -> boolean; deliver(alias, id, raw, rcpt) -> { error } or
+ * The bridge's side. login(alias, password) -> boolean; isOn(alias): the address is on; findRecord(alias):
+ * the account's PigeonIdP record; deliver(alias, id, raw, rcpt) -> { error } or
  * { delivered, failed, later }. mesh: { open, putInBox }. loadSeen/saveSeen keep the ids that ran.
  */
-export async function receiveSends({ mesh, me, login, deliver, maxParts, loadSeen = () => ({}), saveSeen = () => {}, log = () => {}, now = Date.now }) {
+export async function receiveSends({ mesh, me, login, isOn, findRecord, deliver, maxParts, loadSeen = () => ({}), saveSeen = () => {}, log = () => {}, now = Date.now }) {
   const seen = new Map(Object.entries(loadSeen()));
   const assembler = createAssembler({ maxParts, maxAgeMs: FRESH_MS });
   const fresh = (at) => Math.abs(now() - at) < FRESH_MS;
@@ -41,18 +51,21 @@ export async function receiveSends({ mesh, me, login, deliver, maxParts, loadSee
     return true;
   };
   async function handle(value) {
-    const m = await openMessage({ app: SEND_APP, me, value, findRecord: selfNamed });
+    const m = await openMessage({ app: SEND_APP, me, value, findRecord: async (name) => (isKey(name) ? { pub: name } : findRecord(name)) });
     const p = m?.payload;
-    if (!p || !validId(p.id) || !p.reply?.epub) return;
+    if (!p || !validId(p.id) || !p.reply?.epub || !isKey(p.reply.pub ?? '')) return;
     const answer = async (payload) => {
       const record = { epub: p.reply.epub, ...(p.reply.kpub ? { kpub: p.reply.kpub } : {}) };
-      const { key, value: sealed } = await sealMessage({ app: SEND_APP, me, to: m.from, record, payload: { id: p.id, ...payload } });
-      await mesh.putInBox(SEND_APP, m.from, key, sealed);
+      const { key, value: sealed } = await sealMessage({ app: SEND_APP, me, to: p.reply.pub, record, payload: { id: p.id, ...payload } });
+      await mesh.putInBox(SEND_APP, p.reply.pub, key, sealed);
     };
     const say = (payload) => answer(payload).catch((e) => log(`over the mesh: answer not written: ${e.message}`));
     if (!fresh(m.at)) return say({ t: p.t === 'login' ? 'login' : 'done', ok: false, error: "that machine's clock is wrong, or the message is old" });
-    const alias = String(p.alias ?? '').toLowerCase();
-    const right = login(alias, p.password);
+    // Signed by the account itself, or by a sender that gives a mail password.
+    const own = !isKey(m.from);
+    const alias = (own ? m.from : String(p.alias ?? '')).toLowerCase();
+    if (own && !isOn(alias)) return say({ t: p.t === 'login' ? 'login' : 'done', ok: false, error: `${alias}'s address isn't on (Mail in Loft turns it on)` });
+    const right = own || login(alias, p.password);
     if (p.t === 'login') {
       if (!right) log('login: refused, over the mesh');
       return say({ t: 'login', ok: right });
@@ -87,9 +100,10 @@ export async function openSender({ mesh, bridgeAlias, log = () => {}, loginMs = 
     waiting.get(m?.payload?.id)?.(m.payload);
   };
   const box = await watchBox({ mesh, pub: keys.pub, handle, log });
-  const put = async (payload) => {
+  /** login: what login() gave: { me } the person's account, or { alias, password } a mail password. */
+  const put = async (payload, { me: account, ...said }) => {
     const record = await bridge();
-    const { key, value } = await sealMessage({ app: SEND_APP, me, to: bridgeAlias, record, payload: { ...payload, reply: { epub: keys.epub, ...(keys.kpub ? { kpub: keys.kpub } : {}) } } });
+    const { key, value } = await sealMessage({ app: SEND_APP, me: account ?? me, to: bridgeAlias, record, payload: { ...payload, ...said, reply: { pub: keys.pub, epub: keys.epub, ...(keys.kpub ? { kpub: keys.kpub } : {}) } } });
     await mesh.putInBox(SEND_APP, record.pub, key, value);
   };
   /** The answers to one id, those that came before next() too. next(want, ms): the first that `want` takes, or null. */
@@ -108,23 +122,27 @@ export async function openSender({ mesh, bridgeAlias, log = () => {}, loginMs = 
     };
   };
   return {
-    /** True or false; throws when the bridge can't be reached. */
+    /** What send() needs for this person, or false; throws when it can't tell. */
     async login(alias, password) {
+      const record = await mesh.findRecord(alias, 10_000).catch(() => null);
+      const account = record && await verifyAccountRecord(record) ? await openAccountRecord(record, password).catch(() => null) : null;
+      const said = account ? { me: { alias, keys: JSON.parse(JSON.stringify(account)) } } : { alias, password: mailPassword(password) };
+      if (!account && !said.password) return false;
       const id = newId();
       const back = answers(id);
       try {
-        await put({ t: 'login', id, alias, password });
+        await put({ t: 'login', id }, said);
         const p = await back.next((x) => x.t === 'login', loginMs);
         if (!p) throw new Error('the mail bridge did not answer');
         if (p.error) throw new Error(p.error);
-        return p.ok === true;
+        return p.ok === true ? said : false;
       } finally { back.end(); }
     },
-    async send(alias, password, raw, rcpt) {
+    async send(login, raw, rcpt) {
       const id = newId();
       const back = answers(id);
       try {
-        for (const part of splitMail('mail', id, raw, { rcpt })) await put({ ...part, alias, password });
+        for (const part of splitMail('mail', id, raw, { rcpt })) await put(part, login);
         if (!await back.next((x) => x.t === 'taken' || x.t === 'done', takenMs)) throw new Error('the mail bridge did not answer');
         const done = await back.next((x) => x.t === 'done', doneMs);
         // Taken and still at it: it is the bridge's now (it tells Mail how it goes). Saying "try again" here

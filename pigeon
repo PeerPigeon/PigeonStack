@@ -762,8 +762,11 @@ case "$cmd" in
     echo "Waiting for the mesh (the first time can take a couple of minutes)"
     for _ in $(seq 1 180); do sender_ready && break; sleep 1; done
     sender_ready || die "Not up yet: ./pigeon logs sendmail"
-    say "Ready. Your mail password: Mail in Loft, Mail programs. Then:"
-    echo "  printf 'Subject: Hello\n\nHello\n' | sendmail -S 127.0.0.1:${MAIL_SEND_PORT:-2587} -f NAME@$d -auNAME -apMAIL_PASSWORD someone@example.net" ;;
+    say "Ready. With the name and password you log in to PigeonOS or Loft with (it asks for the password):"
+    cat <<EOT
+  read -rsp 'Password: ' P; printf 'Subject: Hello\n\nHello\n' | sendmail -S 127.0.0.1:${MAIL_SEND_PORT:-2587} -f NAME@$d -amLOGIN someone@example.net 4< <(printf 'NAME\n%s\n' "\$P")
+EOT
+    ;;
   name)
     # A name and a Let's Encrypt certificate for this relay on your domain (freertc's `name`, kept by your
     # FreeRTC Worker): then it also serves wss:// on RELAY_TLS_PORT, which https pages (the console) can

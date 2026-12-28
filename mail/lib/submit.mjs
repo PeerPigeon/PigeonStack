@@ -60,7 +60,7 @@ const refuse = (code, text) => Object.assign(new Error(text), { responseCode: co
  * delivers, and resolves to { error } or { delivered, failed: [{ to, error }], later }. tls null: for a port
  * on this machine only, where there is no line to listen in on.
  */
-export function submissionOptions({ domain, host, tls, maxBytes, check, limiter = createLimiter(), aliasOf, send, log = () => {} }) {
+export function submissionOptions({ domain, host, tls, maxBytes, check, limiter = createLimiter(), aliasOf, send, log = () => {}, wrong = "5.7.8 Wrong name or mail password (Mail in Loft makes one; the account's own password isn't it)" }) {
   const own = (s) => `${s.user}@${domain}`;
   const checked = new Map(); // a connection -> what check() said of its login
   return {
@@ -82,7 +82,7 @@ export function submissionOptions({ domain, host, tls, maxBytes, check, limiter 
         if (!right) {
           limiter.fail(ip);
           log(`login: refused from ${ip}`);
-          return cb(refuse(535, "5.7.8 Wrong name or mail password (Mail in Loft makes one; the account's own password isn't it)"));
+          return cb(refuse(535, wrong));
         }
         limiter.ok(ip);
         checked.set(session.id, right);

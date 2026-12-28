@@ -29,9 +29,7 @@ doesn't use the bridge. Who has an address is sealed to the bridge and the admin
 
 ## Mail programs: sendmail, neomutt, himalaya and others
 
-Anyone whose address is on can send from a mail program too. In Mail, **Mail programs** makes a **mail
-password**: it is shown once, sends mail as that person and does nothing else, and can be replaced or taken
-back there. The bridge keeps a salted hash of it. The account's own password is never used here.
+Anyone whose address is on can send from a mail program too.
 
 What is sent always says the person's own address. A message with no `From` gets it; one that says it is from
 somebody else is refused. This only sends: mail that comes in is read in Mail.
@@ -45,15 +43,18 @@ open, on any network):
 ./pigeon sendmail example.com
 ```
 
-From then on mail programs there send to `127.0.0.1` port `2587`, with the person's name and mail password.
-`mail/sender.mjs` takes the mail, on that machine only, seals it to the bridge and puts it in the bridge's box
-on the storage servers; the bridge checks the password, sends it, and the program gets the bridge's answer. The
-storage servers see neither the mail nor the login. It keeps nothing. `./pigeon sendmail off` turns it off.
+From then on mail programs there send to `127.0.0.1` port `2587`, with the person's PigeonIdP name and
+password: the ones they log in to PigeonOS or Loft with. `mail/sender.mjs` takes the mail, on that machine only,
+and opens the account with the password there: the password never leaves the machine. It signs the mail as the
+account, seals it to the bridge and puts it in the bridge's box on the storage servers; the bridge sends it, and
+the program gets the bridge's answer. The storage servers see neither the mail nor who it is from. It keeps
+nothing. A mail password (below) works there too, for a program that shouldn't be given the account's. `./pigeon sendmail off` turns it off.
 
-sendmail (BusyBox's, as on Alpine; `export SMTPHOST=127.0.0.1:2587` saves the `-S`):
+sendmail (BusyBox's, as on Alpine; `export SMTPHOST=127.0.0.1:2587` saves the `-S`). This asks for the password,
+so it is in no history and no list of processes, as it would be with `-ap`:
 
 ```
-printf 'Subject: Hello\n\nHello\n' | sendmail -S 127.0.0.1:2587 -f ann@example.com -auann -apMAIL_PASSWORD someone@example.net
+read -rsp 'Password: ' P; printf 'Subject: Hello\n\nHello\n' | sendmail -S 127.0.0.1:2587 -f ann@example.com -amLOGIN someone@example.net 4< <(printf 'ann\n%s\n' "$P")
 ```
 
 neomutt (`neomuttrc`):
@@ -61,10 +62,11 @@ neomutt (`neomuttrc`):
 ```
 set from="ann@example.com"
 set smtp_url="smtp://ann@127.0.0.1:2587/"
-set smtp_pass="MAIL_PASSWORD"
 set ssl_starttls=no
 set ssl_force_tls=no
 ```
+
+It asks for the password.
 
 himalaya 3 (`config.toml`):
 
@@ -75,12 +77,15 @@ email = "ann@example.com"
 smtp.server = "smtp://127.0.0.1:2587"
 smtp.starttls = false
 smtp.sasl.plain.username = "ann"
-smtp.sasl.plain.password.raw = "MAIL_PASSWORD"
+smtp.sasl.plain.password.raw = "PASSWORD"
 ```
 
 ### Straight to the bridge
 
-Where there is no PigeonStack, a mail program can also log in to the bridge itself:
+Where there is no PigeonStack, a mail program can also log in to the bridge itself, with a **mail password**. In
+Mail, **Mail programs** makes one: it is shown once, sends mail as that person and does nothing else, and can be
+replaced or taken back there. The bridge keeps a salted hash of it. The account's own password is not taken
+here, since the bridge would see it.
 
 | | |
 | --- | --- |

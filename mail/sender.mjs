@@ -1,7 +1,7 @@
 /**
  * For mail programs on this machine (sendmail, neomutt, himalaya): takes their mail on this machine only
- * (127.0.0.1) and hands it to a mail bridge anywhere on the mesh (lib/over.mjs). Keeps nothing: no mail,
- * no password. The login is the bridge's to judge. README: "On any machine, over the mesh".
+ * (127.0.0.1) and hands it to a mail bridge anywhere on the mesh (lib/over.mjs). The login is the person's
+ * account name and password, as they log in to PigeonOS with. Keeps nothing: no mail, no password. README: "On any machine, over the mesh".
  */
 import { SMTPServer } from 'smtp-server';
 import { startMesh } from './lib/mesh.mjs';
@@ -22,9 +22,10 @@ const sender = await openSender({ mesh, bridgeAlias, log });
 
 const server = new SMTPServer(submissionOptions({
   domain, host: 'localhost', tls: null, maxBytes: Number(env.MAIL_MAX_MB ?? 10) * 1024 * 1024, aliasOf, log,
-  check: async (alias, password) => ((await sender.login(alias, password)) ? { password } : false),
-  send: async (alias, raw, rcpt, login) => {
-    const r = await sender.send(alias, login.password, raw, rcpt);
+  wrong: '5.7.8 Wrong name or password (your PigeonIdP account, as you log in to PigeonOS or Loft)',
+  check: (alias, password) => sender.login(alias, password),
+  send: async (_alias, raw, rcpt, login) => {
+    const r = await sender.send(login, raw, rcpt);
     log(`out: ${raw.length} bytes: ${r.error ?? `${r.delivered.length} delivered, ${r.failed.length} failed, ${r.later} later`}`);
     return r;
   },

@@ -352,7 +352,7 @@ const take = (key, value) => { busy = busy.then(() => handle(key, value, box)).c
 box.on('change', (e) => { if (e.op === 'upsert' && e.record) take(e.key, e.record.value); });
 for (const r of await box.list('public').catch(() => [])) take(r.key, r.value);
 const sends = await receiveSends({
-  mesh, me, login, deliver: sendAs, maxParts: MAX_PARTS, log,
+  mesh, me, login, isOn, findRecord: recordOf, deliver: sendAs, maxParts: MAX_PARTS, log,
   loadSeen: () => { try { return JSON.parse(readFileSync(file('sends.json'), 'utf8')); } catch { return {}; } },
   saveSeen: (ids) => writeFileSync(file('sends.json'), JSON.stringify(ids)),
 });
