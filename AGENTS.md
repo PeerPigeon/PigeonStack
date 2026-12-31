@@ -94,6 +94,7 @@ and `sessionId` both match. Building an app: https://docs.peerpigeon.io/guide/qu
 | `./pigeon update` | pull the repos and restart |
 | `./pigeon down` | stop everything |
 | `./pigeon pair` | make it the user's in the console (they sign in on a web page; ask first) |
+| `./pigeon coo send <text>` | say something to whoever is in the current chat room now; `./pigeon coo listen -n 1 -t 60` waits for the next message. Nothing is kept (coo/README.md) |
 
 Do not use `./pigeon logs`: it follows the log and never returns. Read the files in the `PigeonStack-logs`
 folder (`./pigeon status` prints its path), e.g. `tail -n 50 <logs>/relay.log`.

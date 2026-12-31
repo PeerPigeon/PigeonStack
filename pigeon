@@ -21,6 +21,7 @@
 #   ./pigeon claim --remove        nobody's
 #   ./pigeon sendmail <domain>|off   sendmail and other mail programs on this machine send as name@<domain>,
 #                            through that domain's mail bridge, over the mesh (mail/README.md)
+#   ./pigeon coo [...]       chat in the terminal (coo/README.md); works before ./pigeon up too
 #   ./pigeon name [--domain example.com]   a name and certificate for the relay (wss://), on your own domain
 #
 # Settings: .env (see .env.example). The first ./pigeon up writes it; change it later there, then
@@ -33,7 +34,7 @@ AI_LABEL=ooo.peer.pigeonstack.pigeonai
 say() { printf '\033[1m%s\033[0m\n' "$*"; }
 warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
 die() { printf '\033[31m%s\033[0m\n' "$*" >&2; exit 1; }
-usage() { sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'; }
 
 # The first time: where everything goes (the repos and every service's data). On a Mac, external drives
 # come first, largest first, then the home folder; on Linux, real filesystems this user can write to.
@@ -337,6 +338,19 @@ ai_state() {
   if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && pgrep -f "server/server.ts --dir $PIGEONAI_DATA" >/dev/null; then echo "running"; fi
 }
 
+# ---- coo (coo/, README there): chat in the terminal. Its packages are the ones in package.json here.
+coo_run() {
+  if [ -f "$STACK_DIR/.env" ]; then load_env; node=$(find_node)
+  else node=$(command -v node || true); fi
+  [ -n "$node" ] && node_ok "$node" || die "coo needs Node 22.5 or later (nodejs.org), or ./pigeon up first, which installs it."
+  sum=$( (shasum -a 256 "$STACK_DIR/package-lock.json" 2>/dev/null || sha256sum "$STACK_DIR/package-lock.json") | cut -c1-64)
+  if [ "$(cat "$STACK_DIR/node_modules/.pigeon-lock" 2>/dev/null)" != "$sum" ]; then
+    say "coo: installing packages" >&2
+    (cd "$STACK_DIR" && PATH="$(dirname "$node"):$PATH" npm ci --no-audit --no-fund --loglevel=error >&2) || die "coo: npm ci failed (its log above)."
+    echo "$sum" > "$STACK_DIR/node_modules/.pigeon-lock"
+  fi
+  exec "$node" "$STACK_DIR/coo/coo.mjs" "$@"
+}
 # ---- The mail bridge (mail/, README there): takes port 25 on this machine's own address (the router
 # forwards 25 here). Only once MAIL_APP (the Mail app's ID in Loft) and MAIL_DOMAIN are in .env; started
 # again if it stops; its log in PIGEON_LOGS.
@@ -805,6 +819,7 @@ linux_unit() {
 
 cmd="${1:-status}"
 case "$cmd" in help|-h|--help) usage; exit 0 ;; esac
+if [ "$cmd" = coo ]; then shift; coo_run ${1+"$@"}; fi
 if [ "$cmd" = up ]; then
   shift
   while [ $# -gt 0 ]; do

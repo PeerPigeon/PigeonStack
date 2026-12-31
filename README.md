@@ -111,6 +111,7 @@ run asks for the rest (pairing, name, autostart).
 ./pigeon pair                    the relay and PigeonFS become your account's (sign in on a web page)
 ./pigeon claim <key> | --remove  the same with the console's account key, or nobody's
 ./pigeon name [--domain d]       a name and certificate for the relay
+./pigeon coo                     chat in the terminal (coo/README.md); on a machine without PigeonStack too
 ```
 
 `./pigeon status` prints the links, for example:

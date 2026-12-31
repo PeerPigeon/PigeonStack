@@ -1,0 +1,17 @@
+{
+  "name": "pigeonstack-coo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "coo: chat in the terminal over the PeerPigeon mesh. With PigeonStack on the machine or without.",
+  "bin": { "coo": "coo/coo.mjs" },
+  "files": ["coo/", "mail/lib/here.mjs"],
+  "scripts": { "test": "node --test coo/test/*.test.mjs" },
+  "engines": { "node": ">=22.5" },
+  "license": "MIT",
+  "dependencies": {
+    "peerpigeon": "1.2.64",
+    "pigeonidp": "1.0.16",
+    "unsea": "3.2.0"
+  }
+}
