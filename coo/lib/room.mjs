@@ -73,11 +73,11 @@ export function openRoom({ mesh, room, me, config, onMessage, onHere = () => {} 
     return is(record);
   };
   const show = async (m) => {
-    const mine = m.pub === me.keys.pub;
+    // Everything here came in, so it is never `>`: this account on another device is still the other end.
     let name = m.name === DEFAULT_NAME ? DEFAULT_NAME : `${m.name} (guest)`;
-    if (mine) name = me.name;
+    if (m.pub === me.keys.pub && m.qpub === me.keys.qpub) name = me.name;
     else if (m.alias) { const ok = await owns(m.alias, m); name = ok ? m.alias : `${m.alias} (${ok === null ? 'not checked' : 'NOT this account'})`; }
-    await onMessage({ ...m, mine, name });
+    await onMessage({ ...m, mine: false, name });
   };
 
   let queue = Promise.resolve();

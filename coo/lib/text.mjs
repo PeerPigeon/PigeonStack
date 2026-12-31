@@ -8,7 +8,7 @@ const CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u061c\u200e\u200f\u202
 export const cleanText = (text) => String(text ?? '').replace(/\r\n?/g, '\n').replace(CONTROL, '').slice(0, MAX_TEXT);
 export const cleanName = (name) => String(name ?? '').replace(CONTROL, '').replace(/[\s:<>()]+/g, ' ').trim().slice(0, MAX_NAME);
 
-/** `> name: text` for what this person sent, `< name: text` for what came. More lines are set in under the first. */
+/** `> name: text` for what went out from this device, `< name: text` for what came in. More lines are set in under the first. */
 export function line({ mine, name, text }) {
   const head = `${mine ? '>' : '<'} ${name}: `;
   return head + cleanText(text).split('\n').join(`\n${' '.repeat(head.length)}`);

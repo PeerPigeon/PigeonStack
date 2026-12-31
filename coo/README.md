@@ -7,7 +7,7 @@ Chat in the terminal, over the PeerPigeon mesh.
 < coo: test message
 ```
 
-`>` is what you sent, `<` is what came. **Nothing is kept:** a message reaches the people in the room at that moment, and nobody
+`>` went out from here, `<` came in, also when it is your own account on another device. **Nothing is kept:** a message reaches the people in the room at that moment, and nobody
 later. If nobody is there, coo says so and the message is gone.
 
 ## Start
