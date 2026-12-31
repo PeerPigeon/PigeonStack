@@ -23,6 +23,29 @@ bridge, but both are off and neither is for general use until those repos are pu
 - **Yours in the console.** [console.peerpigeon.io](https://console.peerpigeon.io) shows the relay and the
   storage server as yours, with their numbers, once you pair them with your account (below).
 
+## Chat: coo
+
+`coo` is a chat in the terminal, over the mesh, on machines with PigeonStack and without:
+
+```
+./pigeon coo room birds     make a private room; it prints an invite for the other device
+./pigeon coo                chat in it
+```
+
+```
+> coo: test message
+< coo: test message
+```
+
+`>` went out, `<` came in. Nothing is kept: a message reaches whoever is in the room at that moment, encrypted, and is stored
+nowhere. On a machine without PigeonStack (Node 22.5 or later) this installs the `coo` command:
+
+```
+npm install -g https://github.com/PeerPigeon/PigeonStack/archive/refs/heads/main.tar.gz
+```
+
+Rooms, networks, signing in with PigeonIdP and the rest: [coo/README.md](coo/README.md).
+
 ## How it runs
 
 Everything runs on the machine itself, with Node, on macOS or Linux: no VM, no containers.
